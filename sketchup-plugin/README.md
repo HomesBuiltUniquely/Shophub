@@ -1,65 +1,71 @@
-# Home & Merry — SketchUp plugin
+# Home & Merry — SketchUp cabinet plugin
 
-This plugin does **not** embed the Next.js app. It opens a small browser panel inside SketchUp and loads your live shop URL.
+Works like Prolance for the core loop: open a catalog panel → pick a product → **place a cabinet in the SketchUp model**.
 
 ```
-Website (Vercel / localhost)  ←── HtmlDialog ──→  Plugin (.rb)  ←──→  SketchUp
+ShopHub /sketchup  ←── HtmlDialog bridge ──→  Ruby plugin  ──→  place_component
+                         place_cabinet()              parametric carcase
+                                                      or .skp download
 ```
+
+Prolance itself is a large encrypted CAD suite (shutters, wardrobe internals, BOQ, 2D layouts). This plugin ships the **placement** workflow first: catalog + parametric carcase (and real `.skp` when `upload_draw` is a SketchUp file).
 
 ## Files
 
 ```
 sketchup-plugin/
-├── home_merry_loader.rb    # Extension registration
+├── home_merry_loader.rb
 └── home_merry/
-    ├── main.rb             # Opens UI::HtmlDialog with your shop URL
-    ├── icon_small.png      # Optional 24×24 toolbar icon
-    └── icon_large.png      # Optional 32×32 toolbar icon
+    ├── main.rb              # HtmlDialog + place_cabinet bridge
+    ├── cabinet_builder.rb   # Parametric carcase (W×D×H mm)
+    ├── icon_small.png       # Optional 24×24
+    └── icon_large.png       # Optional 32×32
 ```
+
+Website routes:
+
+- `/sketchup` — catalog UI for the plugin panel
+- `/api/sketchup/catalog` — published products + dimensions for placement
 
 ## 1. Set your URL
 
 Edit `home_merry/main.rb`:
 
 ```ruby
-SHOP_URL = 'https://shophub-8eas.vercel.app'  # production
-# SHOP_URL = 'http://localhost:3000'          # local Next.js only
+SHOP_URL = 'https://shophub-8eas.vercel.app'
+# SHOP_URL = 'http://localhost:3000'
 ```
 
-Use **HTTPS** for anything you ship to others.
+## 2. Install
 
-## 2. Dev install (your Mac)
+**Dev (Mac):** copy `home_merry_loader.rb` + `home_merry/` into  
+`~/Library/Application Support/SketchUp 2026/SketchUp/Plugins`  
+(change year as needed). Restart SketchUp.
 
-1. Copy `home_merry_loader.rb` and the `home_merry/` folder into:
+**Anywhere:** Extensions → Extension Manager → Install Extension → pick `home_merry.rbz`.
 
-   `~/Library/Application Support/SketchUp 2026/SketchUp/Plugins`
+## 3. Use
 
-   (Change `2026` to your SketchUp year.)
+1. **Extensions → Home & Merry Cabinets** (or toolbar).
+2. Sign in inside the panel if asked.
+3. Click **Place in SketchUp**.
+4. Click in the model to drop the cabinet (same as Prolance’s place tool).
 
-2. Quit SketchUp fully, then reopen it.
-3. Menu: **Extensions → Home & Merry Shop** (or the toolbar button).
+- If the product has a `.skp` URL in `upload_draw`, that model is loaded.
+- Otherwise a carcase is built from **width × length × height** (cm → mm): width × depth × height.
 
-Ruby errors appear under **Window → Ruby Console**.
-
-## 3. Package as `.rbz`
-
-From this folder (`sketchup-plugin/`):
+## 4. Package `.rbz`
 
 ```bash
 cd sketchup-plugin
 zip -r home_merry.rbz home_merry_loader.rb home_merry
 ```
 
-Open the zip and confirm the loader and `home_merry/` are at the **top level** (not nested in another folder).
-
-## 4. Install on any SketchUp
-
-1. **Extensions → Extension Manager → Install Extension**
-2. Pick `home_merry.rbz`
-3. Restart SketchUp
+Confirm the zip root contains the loader and `home_merry/` (not an extra nested folder).
 
 ## Notes
 
-- Deploy website changes as usual; users see them next time they open the panel.
-- Login / payment redirects can fail inside the embedded window. From Ruby you can open the system browser with `UI.openURL('https://…/checkout')`.
-- Keep the shop layout usable around **450px** width for the panel.
+- Deploy ShopHub so `/sketchup` is live before testers open the panel.
+- Login / OAuth may need the system browser (`open_external` callback).
+- Keep the panel around **450–480px** wide.
+- Ruby errors: **Window → Ruby Console**.

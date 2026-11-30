@@ -42,3 +42,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Local SketchUp reference assets (too large / third-party)
+ERP -video.mp4
+Prolance SketchUpV2.rbz
+sketchup-plugin/_prolance_extract/
+sketchup-plugin/_video_frames/

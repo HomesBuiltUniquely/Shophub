@@ -3,9 +3,9 @@
 require 'sketchup.rb'
 require 'extensions.rb'
 
-extension = SketchupExtension.new('Home & Merry Shop', 'home_merry/main')
-extension.version     = '1.0.0'
+extension = SketchupExtension.new('Home & Merry Cabinets', 'home_merry/main')
+extension.version     = '1.1.0'
 extension.creator     = 'Home & Merry'
-extension.description = 'Opens the Home & Merry catalog and shop inside SketchUp'
+extension.description = 'Browse the Home & Merry catalog and place cabinets in the SketchUp model'
 
 Sketchup.register_extension(extension, true)
