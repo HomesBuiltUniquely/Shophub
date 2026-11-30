@@ -38,11 +38,12 @@ export function s3PublicUrl(key: string) {
   return `${publicBase}/${key.replace(/^\/+/, '')}`;
 }
 
-export async function uploadImageToS3(params: {
+export async function uploadToS3(params: {
   body: Buffer;
   contentType: string;
   folder: string;
   filename: string;
+  cacheControl?: string;
 }) {
   const { bucket, keyPrefix } = getS3Config();
   const key = `${keyPrefix}/${params.folder}/${params.filename}`.replace(/\/+/g, '/');
@@ -52,8 +53,17 @@ export async function uploadImageToS3(params: {
       Key: key,
       Body: params.body,
       ContentType: params.contentType,
-      CacheControl: 'public, max-age=31536000, immutable',
+      CacheControl: params.cacheControl || 'public, max-age=31536000, immutable',
     })
   );
   return { key, url: s3PublicUrl(key) };
+}
+
+export async function uploadImageToS3(params: {
+  body: Buffer;
+  contentType: string;
+  folder: string;
+  filename: string;
+}) {
+  return uploadToS3(params);
 }

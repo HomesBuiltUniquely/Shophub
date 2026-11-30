@@ -48,3 +48,6 @@ ERP -video.mp4
 Prolance SketchUpV2.rbz
 sketchup-plugin/_prolance_extract/
 sketchup-plugin/_video_frames/
+sketchup-plugin/_cabinet_library/
+sketchup-plugin/.venv/
+sketchup-plugin/_cabinet_download.log

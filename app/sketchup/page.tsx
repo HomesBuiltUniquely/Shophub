@@ -74,14 +74,16 @@ export default function SketchUpCatalogPage() {
         credentials: 'include',
         cache: 'no-store',
       });
-      if (res.status === 401) {
+      const json = await res.json();
+      if (res.status === 401 && (!json.items || json.items.length === 0)) {
         setAuthNeeded(true);
         setItems([]);
         return;
       }
       setAuthNeeded(false);
-      const json = await res.json();
-      if (!res.ok) throw new Error(json?.error || 'Failed to load catalog');
+      if (!res.ok && (!json.items || json.items.length === 0)) {
+        throw new Error(json?.error || 'Failed to load catalog');
+      }
       setItems(Array.isArray(json.items) ? json.items : []);
     } catch (e: any) {
       setError(e?.message || 'Failed to load catalog');
@@ -163,9 +165,9 @@ export default function SketchUpCatalogPage() {
       </header>
 
       <main className="px-3 py-3 pb-24">
-        {authNeeded ? (
+        {authNeeded && items.length === 0 ? (
           <div className="rounded-xl border border-white/10 bg-white/5 p-5 text-center">
-            <p className="text-sm text-white/80">Sign in to load your published catalog.</p>
+            <p className="text-sm text-white/80">Sign in to load your published shop catalog, or wait for the S3 cabinet library.</p>
             <button
               type="button"
               onClick={openLogin}

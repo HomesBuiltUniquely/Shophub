@@ -58,18 +58,55 @@ function mapRow(row: any): CatalogItem {
   };
 }
 
-export async function GET(request: NextRequest) {
+function manifestUrl() {
+  const configured = process.env.CABINET_MANIFEST_URL?.trim();
+  if (configured) return configured;
+  const bucket = process.env.S3_BUCKET_NAME?.trim();
+  const region = process.env.AWS_REGION || 'ap-south-2';
+  const prefix = (process.env.S3_KEY_PREFIX || 'shophub').replace(/^\/+|\/+$/g, '');
+  const base =
+    process.env.S3_PUBLIC_BASE_URL?.replace(/\/+$/, '') ||
+    (bucket ? `https://${bucket}.s3.${region}.amazonaws.com` : '');
+  if (!base) return '';
+  return `${base}/${prefix}/cabinets/manifest.json`;
+}
+
+async function loadS3Cabinets(): Promise<CatalogItem[]> {
+  const url = manifestUrl();
+  if (!url) return [];
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const items = Array.isArray(json?.items) ? json.items : [];
+    return items
+      .map((row: any): CatalogItem => ({
+        id: String(row.id || row.sku || row.name || '').trim(),
+        sku: String(row.sku || '').trim(),
+        name: String(row.name || 'Cabinet').trim(),
+        category: String(row.category || 'Cabinetry').trim() || 'Cabinetry',
+        price: Number(row.price ?? 0) || 0,
+        image: String(row.image || '').trim(),
+        width_mm: Number(row.width_mm ?? 600) || 600,
+        depth_mm: Number(row.depth_mm ?? 580) || 580,
+        height_mm: Number(row.height_mm ?? 720) || 720,
+        skp_url: String(row.skp_url || '').trim(),
+        cabinet_type: String(row.cabinet_type || inferCabinetType(String(row.name || ''), Number(row.height_mm) || 720)),
+      }))
+      .filter((item: CatalogItem) => item.id && item.name && item.skp_url);
+  } catch (error) {
+    console.warn('[API /api/sketchup/catalog] S3 manifest skipped:', (error as Error)?.message || error);
+    return [];
+  }
+}
+
+async function loadDbCabinets(request: NextRequest): Promise<CatalogItem[]> {
   try {
     await ensureAuthSchema();
     const session = getSessionFromRequest(request);
-    if (!session) {
-      return NextResponse.json({ error: 'Sign in required.', items: [] }, { status: 401 });
-    }
+    if (!session) return [];
 
-    const { searchParams } = request.nextUrl;
-    const q = String(searchParams.get('q') || '').trim().toLowerCase();
     const pool = getHomesMerryDbPool();
-
     const [rows]: any = await pool.query(
       `SELECT prod_id, sku_id, offering_name, category, selling_price, primary_image,
               length_cm, width_cm, height_cm, is_published, approval_status,
@@ -82,30 +119,47 @@ export async function GET(request: NextRequest) {
        LIMIT 300`
     );
 
-    let items = (Array.isArray(rows) ? rows : []).map((row: any) =>
-      mapRow({
-        ...row,
-        unit_price: row.selling_price,
-        upload_draw: row.upload_draw || '',
-      })
-    );
+    return (Array.isArray(rows) ? rows : [])
+      .map((row: any) =>
+        mapRow({
+          ...row,
+          unit_price: row.selling_price,
+          upload_draw: row.upload_draw || '',
+        })
+      )
+      .filter((item: CatalogItem) => {
+        const n = `${item.name} ${item.category}`.toLowerCase();
+        return !n.includes('service') && !n.includes('consultation') && !n.includes('warranty');
+      });
+  } catch (error) {
+    console.warn('[API /api/sketchup/catalog] DB catalog skipped:', (error as Error)?.message || error);
+    return [];
+  }
+}
 
+export async function GET(request: NextRequest) {
+  try {
+    const { searchParams } = request.nextUrl;
+    const q = String(searchParams.get('q') || '').trim().toLowerCase();
+
+    const [s3Items, dbItems] = await Promise.all([loadS3Cabinets(), loadDbCabinets(request)]);
+    const merged = new Map<string, CatalogItem>();
+    for (const item of dbItems) merged.set(item.id, item);
+    // S3 library wins when both exist (real .skp placement)
+    for (const item of s3Items) merged.set(item.id, item);
+
+    let items = Array.from(merged.values());
     if (q) {
-      items = items.filter((item: CatalogItem) => {
+      items = items.filter((item) => {
         const hay = `${item.name} ${item.sku} ${item.category}`.toLowerCase();
         return hay.includes(q);
       });
     }
 
-    // Prefer furniture-like items; keep services out of cabinet placer
-    items = items.filter((item: CatalogItem) => {
-      const n = `${item.name} ${item.category}`.toLowerCase();
-      return !n.includes('service') && !n.includes('consultation') && !n.includes('warranty');
-    });
-
     return NextResponse.json({
       items,
       count: items.length,
+      sources: { s3: s3Items.length, db: dbItems.length },
       plugin: 'home-merry-sketchup',
     });
   } catch (error: any) {
