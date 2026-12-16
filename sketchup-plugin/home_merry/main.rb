@@ -112,27 +112,91 @@ module HomeMerryShop
     UI.messagebox("Home & Merry could not place cabinet:\n#{e.message}")
   end
 
+  # Make the component origin = bottom-front-left of the geometry so the
+  # place-component cursor sits on the cabinet (Prolance SKPs often have
+  # world-offset axes).
+  def self.prepare_definition_for_placement!(definition, data)
+    ents = definition.entities
+    return if ents.empty?
+
+    bounds = definition.bounds
+    return unless bounds && bounds.valid?
+
+    min = bounds.min
+    if min.x != 0.0 || min.y != 0.0 || min.z != 0.0
+      shift = Geom::Transformation.translation(Geom::Vector3d.new(-min.x, -min.y, -min.z))
+      ents.transform_entities(shift, ents.to_a)
+    end
+
+    bounds = definition.bounds
+    return unless bounds && bounds.valid?
+
+    tw = data[:width_mm].to_f
+    td = data[:depth_mm].to_f
+    th = data[:height_mm].to_f
+    return if tw <= 0 || td <= 0 || th <= 0
+
+    cw = bounds.width.to_f
+    cd = bounds.depth.to_f
+    ch = bounds.height.to_f
+    return if cw < 0.001 || cd < 0.001 || ch < 0.001
+
+    sx = (tw / 25.4) / cw
+    sy = (td / 25.4) / cd
+    sz = (th / 25.4) / ch
+    return if (sx - 1.0).abs < 0.01 && (sy - 1.0).abs < 0.01 && (sz - 1.0).abs < 0.01
+
+    ents.transform_entities(Geom::Transformation.scaling(ORIGIN, sx, sy, sz), ents.to_a)
+  end
+
+  def self.placement_definition(model, source_definition, data)
+    # Clone into a unique definition so we can safely move origin / scale
+    # without mutating a cached library component.
+    temp = model.active_entities.add_instance(source_definition, IDENTITY)
+    temp.make_unique
+    definition = temp.definition
+    temp.erase!
+
+    prepare_definition_for_placement!(definition, data)
+
+    label = data[:name].to_s.strip
+    label = definition.name if label.empty?
+    definition.name = "HM #{label}"[0, 80]
+    definition.set_attribute('HomeMerry', 'sku', data[:sku].to_s)
+    definition.set_attribute('HomeMerry', 'name', data[:name].to_s)
+    definition.set_attribute('HomeMerry', 'source', data[:skp_url].to_s.empty? ? 'parametric' : 'skp')
+    definition
+  end
+
+  def self.begin_place(model, definition)
+    return unless definition
+
+    Sketchup.set_status_text("Click in the model to place: #{definition.name}")
+    # Defer place_component one tick — more reliable after definition edits / URL load
+    UI.start_timer(0.05, false) do
+      model.place_component(definition, false)
+    end
+  end
+
   def self.place_parametric(model, data)
     definition = nil
     model.start_operation('Place Home & Merry Cabinet', true)
     begin
-      definition = CabinetBuilder.build(model.definitions, data)
+      built = CabinetBuilder.build(model.definitions, data)
+      definition = placement_definition(model, built, data)
       model.commit_operation
     rescue StandardError
       model.abort_operation
       raise
     end
 
-    return unless definition
-
-    Sketchup.set_status_text("Click in the model to place: #{definition.name}")
-    model.place_component(definition, false)
+    begin_place(model, definition)
   end
 
   def self.place_skp(model, url, data)
     handler = LoadHandler.new
-    definition = model.definitions.load_from_url(url, handler)
-    if definition.nil?
+    loaded = model.definitions.load_from_url(url, handler)
+    if loaded.nil?
       msg = handler.error.to_s
       msg = 'Could not download .skp — placing a parametric cabinet instead.' if msg.empty?
       Sketchup.set_status_text(msg)
@@ -140,14 +204,17 @@ module HomeMerryShop
       return
     end
 
-    unless data[:sku].to_s.empty?
-      definition.set_attribute('HomeMerry', 'sku', data[:sku].to_s)
-      definition.set_attribute('HomeMerry', 'name', data[:name].to_s)
-      definition.set_attribute('HomeMerry', 'source', 'skp')
+    definition = nil
+    model.start_operation('Prepare Home & Merry Cabinet', true)
+    begin
+      definition = placement_definition(model, loaded, data)
+      model.commit_operation
+    rescue StandardError
+      model.abort_operation
+      raise
     end
 
-    Sketchup.set_status_text("Click in the model to place: #{definition.name}")
-    model.place_component(definition, false)
+    begin_place(model, definition)
   end
 
   def self.open_in_browser(path = '/')
