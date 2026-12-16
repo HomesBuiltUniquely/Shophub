@@ -159,7 +159,7 @@ module HomeMerryShop
   # place-component cursor sits on the cabinet.
   def self.prepare_definition_for_placement!(definition, data)
     ents = definition.entities
-    return if ents.empty?
+    return if ents.nil? || ents.length < 1
 
     # Remove any nested scale figures that survived extraction
     ents.to_a.each do |entity|
