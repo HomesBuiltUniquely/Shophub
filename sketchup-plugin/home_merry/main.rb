@@ -113,8 +113,8 @@ module HomeMerryShop
   end
 
   SCALE_FIGURE_RE = /susan|sang|foxtrot|stormtrooper|scale\s*figure|2d\s*person|\bteddy\b|\bhuman\b|\bwoman\b|\bman\b|\bperson\b/i
-  # Prolance helper layers/parts inflate the place bounds (door swing arcs, etc.)
-  HELPER_RE = /swing|guide|helper|symbol|ruler|dimension|laying|dash|2d_|ghost|preview_path|open\s*path/i
+  # Prolance helper layers/parts/materials inflate place bounds (door swing arcs, etc.)
+  HELPER_RE = /swing|guide|helper|symbol|ruler|dimension|laying|dash|2d_|ghost|preview_path|open\s*path|shutter_swing|prolance_shutter_swing|layer_06/i
 
   def self.scale_figure_entity?(entity)
     name = entity.respond_to?(:name) ? entity.name.to_s : ''
@@ -125,20 +125,38 @@ module HomeMerryShop
     !!(name =~ SCALE_FIGURE_RE || def_name =~ SCALE_FIGURE_RE)
   end
 
+  def self.helper_label?(text)
+    t = text.to_s
+    !!(t =~ HELPER_RE || t =~ SCALE_FIGURE_RE)
+  end
+
+  def self.material_helper?(material)
+    return false unless material
+    helper_label?(material.name)
+  end
+
   def self.helper_entity?(entity)
     return true if scale_figure_entity?(entity)
     return true unless entity.valid?
 
     name = entity.respond_to?(:name) ? entity.name.to_s : ''
-    return true if name =~ HELPER_RE
+    return true if helper_label?(name)
 
     if entity.respond_to?(:layer) && entity.layer
-      return true if entity.layer.name.to_s =~ HELPER_RE || entity.layer.name.to_s =~ /shutter_swing/i
+      return true if helper_label?(entity.layer.name)
+    end
+
+    if entity.respond_to?(:material) && material_helper?(entity.material)
+      return true
+    end
+
+    if entity.is_a?(Sketchup::Face) && material_helper?(entity.back_material)
+      return true
     end
 
     if entity.is_a?(Sketchup::ComponentInstance) && entity.definition
       dname = entity.definition.name.to_s
-      return true if dname =~ HELPER_RE || dname =~ SCALE_FIGURE_RE
+      return true if helper_label?(dname)
     end
 
     # Construction / annotation entities
@@ -147,7 +165,9 @@ module HomeMerryShop
                    entity.is_a?(Sketchup::SectionPlane) ||
                    entity.is_a?(Sketchup::Text) ||
                    entity.is_a?(Sketchup::DimensionLinear) ||
-                   entity.is_a?(Sketchup::DimensionRadial)
+                   entity.is_a?(Sketchup::DimensionRadial) ||
+                   entity.is_a?(Sketchup::Image) ||
+                   entity.is_a?(Sketchup::Axes)
 
     false
   end
@@ -156,6 +176,19 @@ module HomeMerryShop
     return 0.0 unless bounds && bounds.valid?
 
     bounds.width.to_f * bounds.depth.to_f * bounds.height.to_f
+  end
+
+  def self.face_bounds(entities)
+    bb = Geom::BoundingBox.new
+    return bb if entities.nil?
+
+    entities.grep(Sketchup::Face).each do |face|
+      next unless face.valid?
+      next if helper_entity?(face)
+
+      bb.add(face.bounds)
+    end
+    bb
   end
 
   def self.purge_helpers!(entities, depth = 0)
@@ -178,6 +211,36 @@ module HomeMerryShop
     end
   end
 
+  # After flatten: drop loose edges/curves that are not part of a face (swing arcs).
+  def self.keep_solid_geometry!(entities)
+    return if entities.nil?
+
+    face_edges = {}
+    entities.grep(Sketchup::Face).each do |face|
+      next unless face.valid?
+
+      face.edges.each { |edge| face_edges[edge.entityID] = true if edge.valid? }
+    end
+
+    entities.to_a.each do |entity|
+      next unless entity.valid?
+
+      if entity.is_a?(Sketchup::Face)
+        entity.erase! if helper_entity?(entity)
+        next
+      end
+
+      if entity.is_a?(Sketchup::Edge)
+        keep = face_edges[entity.entityID] && !helper_entity?(entity)
+        entity.erase! unless keep
+        next
+      end
+
+      # No nested leftovers, construction, or annotations in the place definition
+      entity.erase! if entity.respond_to?(:erase!)
+    end
+  end
+
   # Explode nested components/groups so bounds match visible solid geometry.
   def self.flatten_definition!(definition)
     return unless definition && definition.entities
@@ -196,8 +259,19 @@ module HomeMerryShop
       end
     end
 
-    # Remove leftover helpers after explode
+    # Remove leftover helpers after explode, then strip orphan swing edges
     purge_helpers!(definition.entities)
+    keep_solid_geometry!(definition.entities)
+  end
+
+  # Prefer the largest solid (face) volume — swing arcs inflate definition.bounds.
+  def self.instance_solid_volume(inst)
+    return 0.0 unless inst && inst.definition
+
+    bb = face_bounds(inst.definition.entities)
+    return 0.0 unless bb.valid? && bb.width.to_f > 0 && bb.depth.to_f > 0 && bb.height.to_f > 0
+
+    bounds_volume(bb)
   end
 
   # Prolance .skp files are full models (cabinet + SketchUp scale figure).
@@ -206,9 +280,12 @@ module HomeMerryShop
     instances = root_definition.entities.grep(Sketchup::ComponentInstance)
     cabinet_instances = instances.reject { |inst| helper_entity?(inst) }
 
-    # Prefer the largest non-helper component in the SKP
+    # Prefer the largest non-helper component by solid face volume
     if cabinet_instances.any?
-      best = cabinet_instances.max_by { |inst| bounds_volume(inst.bounds) }
+      best = cabinet_instances.max_by { |inst| instance_solid_volume(inst) }
+      vol = instance_solid_volume(best)
+      # Fall back to raw bounds if faces weren't readable yet
+      best = cabinet_instances.max_by { |inst| bounds_volume(inst.bounds) } if vol <= 0.0
       return best.definition if best && best.definition
     end
 
@@ -232,7 +309,8 @@ module HomeMerryShop
     ents = definition.entities
     return if ents.nil? || ents.length < 1
 
-    bounds = definition.bounds
+    bounds = face_bounds(ents)
+    bounds = definition.bounds unless bounds.valid? && bounds.width.to_f > 0
     return unless bounds && bounds.valid?
 
     min = bounds.min
@@ -241,7 +319,8 @@ module HomeMerryShop
       ents.transform_entities(shift, ents.to_a)
     end
 
-    bounds = definition.bounds
+    bounds = face_bounds(definition.entities)
+    bounds = definition.bounds unless bounds.valid? && bounds.width.to_f > 0
     return unless bounds && bounds.valid?
 
     tw = data[:width_mm].to_f
@@ -254,7 +333,7 @@ module HomeMerryShop
     ch = bounds.height.to_f
     return if cw < 0.001 || cd < 0.001 || ch < 0.001
 
-    # Don't scale if source bounds are still absurdly large
+    # Don't scale if source bounds are still absurdly large (mm)
     return if [cw, cd, ch].max * 25.4 > 5000.0
 
     sx = (tw / 25.4) / cw
