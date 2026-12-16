@@ -159,9 +159,8 @@ module HomeMerryShop
       return true if helper_label?(dname)
     end
 
-    # Construction / annotation entities
+    # Annotation / swing guides — keep ConstructionPoints (placement snap dots)
     return true if entity.is_a?(Sketchup::ConstructionLine) ||
-                   entity.is_a?(Sketchup::ConstructionPoint) ||
                    entity.is_a?(Sketchup::SectionPlane) ||
                    entity.is_a?(Sketchup::Text) ||
                    entity.is_a?(Sketchup::DimensionLinear) ||
@@ -212,14 +211,28 @@ module HomeMerryShop
   end
 
   # After flatten: drop loose edges/curves that are not part of a face (swing arcs).
+  # Keep ConstructionPoints near the solid — those are placement/rotation snap dots.
   def self.keep_solid_geometry!(entities)
     return if entities.nil?
 
     face_edges = {}
+    solid_bb = Geom::BoundingBox.new
     entities.grep(Sketchup::Face).each do |face|
       next unless face.valid?
+      next if helper_entity?(face)
 
+      solid_bb.add(face.bounds)
       face.edges.each { |edge| face_edges[edge.entityID] = true if edge.valid? }
+    end
+
+    # Slightly expand so corner guide points survive
+    margin = 1.0 # inch
+    point_ok = lambda do |point|
+      return false unless solid_bb.valid?
+
+      point.x >= solid_bb.min.x - margin && point.x <= solid_bb.max.x + margin &&
+        point.y >= solid_bb.min.y - margin && point.y <= solid_bb.max.y + margin &&
+        point.z >= solid_bb.min.z - margin && point.z <= solid_bb.max.z + margin
     end
 
     entities.to_a.each do |entity|
@@ -236,8 +249,40 @@ module HomeMerryShop
         next
       end
 
-      # No nested leftovers, construction, or annotations in the place definition
+      if entity.is_a?(Sketchup::ConstructionPoint)
+        # Drop swing-path dots far outside the cabinet; keep corner snap points
+        entity.erase! if helper_entity?(entity) || !point_ok.call(entity.position)
+        next
+      end
+
+      # Nested leftovers / annotations
       entity.erase! if entity.respond_to?(:erase!)
+    end
+  end
+
+  # Ensure bottom-corner snap points exist for place/rotate inference.
+  def self.ensure_placement_points!(definition)
+    return unless definition && definition.entities
+
+    ents = definition.entities
+    bb = face_bounds(ents)
+    bb = definition.bounds unless bb.valid? && bb.width.to_f > 0
+    return unless bb && bb.valid?
+
+    existing = ents.grep(Sketchup::ConstructionPoint).map { |cp| cp.position.to_a.map { |v| v.round(4) } }
+    z = bb.min.z
+    corners = [
+      Geom::Point3d.new(bb.min.x, bb.min.y, z),
+      Geom::Point3d.new(bb.max.x, bb.min.y, z),
+      Geom::Point3d.new(bb.min.x, bb.max.y, z),
+      Geom::Point3d.new(bb.max.x, bb.max.y, z)
+    ]
+
+    corners.each do |pt|
+      key = pt.to_a.map { |v| v.round(4) }
+      next if existing.include?(key)
+
+      ents.add_cpoint(pt)
     end
   end
 
@@ -421,6 +466,170 @@ module HomeMerryShop
 
     # Per-cabinet tags so Tags panel hide only affects that unit
     remap_to_unique_tags!(definition, model) if model
+    ensure_placement_points!(definition)
+  end
+
+  # Two-click place: 1) position  2) rotation — snap dots + live preview.
+  class PlaceCabinetTool
+    def initialize(definition)
+      @definition = definition
+      @ip = Sketchup::InputPoint.new
+      @ip_ref = Sketchup::InputPoint.new
+      @state = :position # :position → :rotate
+      @instance = nil
+      @origin = nil
+      @angle = 0.0
+      @dragged = false
+    end
+
+    def activate
+      @state = :position
+      @angle = 0.0
+      model = Sketchup.active_model
+      model.start_operation('Place Home & Merry Cabinet', true)
+      @instance = model.active_entities.add_instance(@definition, IDENTITY)
+      Sketchup.set_status_text('Home & Merry: click to set position — then click to set rotation. Esc cancels.')
+    rescue StandardError
+      model.abort_operation if model
+      raise
+    end
+
+    def deactivate(view)
+      view.invalidate if view
+    end
+
+    def resume(view)
+      view.invalidate if view
+    end
+
+    def onCancel(_reason, view)
+      cleanup_preview!
+      view.invalidate if view
+    end
+
+    def getExtents
+      bb = Geom::BoundingBox.new
+      bb.add(@ip.position) if @ip && @ip.valid?
+      bb.add(@origin) if @origin
+      bb.add(@instance.bounds) if @instance && @instance.valid?
+      bb
+    end
+
+    def onMouseMove(_flags, x, y, view)
+      if @state == :position
+        @ip.pick(view, x, y)
+        if @ip.valid? && @instance && @instance.valid?
+          @instance.transformation = Geom::Transformation.translation(@ip.position)
+        end
+      else
+        @ip.pick(view, x, y, @ip_ref)
+        update_rotation!(@ip.position) if @origin && @instance && @instance.valid?
+      end
+      view.tooltip = (@ip.tooltip if @ip)
+      view.invalidate
+    end
+
+    def onLButtonDown(_flags, x, y, view)
+      @ip.pick(view, x, y)
+      return unless @ip.valid?
+      return unless @instance && @instance.valid?
+
+      if @state == :position
+        @origin = @ip.position
+        @ip_ref.copy!(@ip)
+        @instance.transformation = Geom::Transformation.translation(@origin)
+        @state = :rotate
+        Sketchup.set_status_text('Home & Merry: move to rotate, click to confirm (arrows = 90°). Esc cancels.')
+      else
+        update_rotation!(@ip.position)
+        Sketchup.active_model.commit_operation
+        @instance = nil
+        Sketchup.active_model.select_tool(nil)
+      end
+      view.invalidate
+    end
+
+    def onKeyDown(key, _repeat, _flags, view)
+      if @state == :rotate && @instance && @instance.valid? && @origin
+        step = 90.0.degrees
+        case key
+        when VK_LEFT, VK_UP
+          @angle += step
+          apply_transform!
+          view.invalidate
+          return true
+        when VK_RIGHT, VK_DOWN
+          @angle -= step
+          apply_transform!
+          view.invalidate
+          return true
+        end
+      end
+      false
+    end
+
+    def draw(view)
+      return unless @ip && @ip.valid?
+
+      @ip.draw(view)
+      pts = []
+      pts << @ip.position
+      pts << @origin if @origin
+      view.draw_points(pts, 10, 2, 'red')
+
+      if @state == :rotate && @origin
+        view.drawing_color = 'red'
+        view.line_width = 2
+        view.draw(GL_LINES, [@origin, @ip.position])
+      end
+
+      # Draw definition snap dots in world space so they stay visible while placing
+      draw_definition_points(view)
+    end
+
+    private
+
+    def draw_definition_points(view)
+      return unless @instance && @instance.valid? && @definition
+
+      tr = @instance.transformation
+      world_pts = @definition.entities.grep(Sketchup::ConstructionPoint).map do |cp|
+        next unless cp.valid?
+
+        tr * cp.position
+      end.compact
+      return if world_pts.empty?
+
+      view.draw_points(world_pts, 8, 1, 'blue')
+    end
+
+    def cleanup_preview!
+      model = Sketchup.active_model
+      model.abort_operation
+    rescue StandardError
+      @instance.erase! if @instance && @instance.valid?
+    ensure
+      @instance = nil
+      Sketchup.active_model.select_tool(nil)
+    end
+
+    def update_rotation!(point)
+      return unless @origin && point
+
+      vec = Geom::Vector3d.new(point.x - @origin.x, point.y - @origin.y, 0.0)
+      return if vec.length < 0.001
+
+      @angle = Math.atan2(vec.y, vec.x)
+      apply_transform!
+    end
+
+    def apply_transform!
+      return unless @instance && @instance.valid? && @origin
+
+      tr = Geom::Transformation.translation(@origin) *
+           Geom::Transformation.rotation(ORIGIN, Z_AXIS, @angle)
+      @instance.transformation = tr
+    end
   end
 
   def self.placement_definition(model, source_definition, data)
@@ -447,10 +656,10 @@ module HomeMerryShop
   def self.begin_place(model, definition)
     return unless definition
 
-    Sketchup.set_status_text("Click in the model to place: #{definition.name}")
-    # Defer place_component one tick — more reliable after definition edits / URL load
+    Sketchup.set_status_text("Place #{definition.name}: click position, then click to rotate")
+    # Defer tool push — more reliable after definition edits / URL load / HtmlDialog
     UI.start_timer(0.05, false) do
-      model.place_component(definition, false)
+      model.select_tool(PlaceCabinetTool.new(definition))
     end
   end
 
