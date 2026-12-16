@@ -112,12 +112,61 @@ module HomeMerryShop
     UI.messagebox("Home & Merry could not place cabinet:\n#{e.message}")
   end
 
+  SCALE_FIGURE_RE = /susan|sang|foxtrot|stormtrooper|scale\s*figure|2d\s*person|\bteddy\b|\bhuman\b|\bwoman\b|\bman\b|\bperson\b/i
+
+  def self.scale_figure_entity?(entity)
+    name = ''
+    def_name = ''
+    if entity.respond_to?(:name)
+      name = entity.name.to_s
+    end
+    if entity.is_a?(Sketchup::ComponentInstance) && entity.definition
+      def_name = entity.definition.name.to_s
+    end
+    !!(name =~ SCALE_FIGURE_RE || def_name =~ SCALE_FIGURE_RE)
+  end
+
+  def self.bounds_volume(bounds)
+    return 0.0 unless bounds && bounds.valid?
+
+    bounds.width.to_f * bounds.depth.to_f * bounds.height.to_f
+  end
+
+  # Prolance .skp files are full models (cabinet + SketchUp scale figure).
+  # Return a definition that contains only cabinet geometry.
+  def self.extract_cabinet_definition(model, root_definition)
+    instances = root_definition.entities.grep(Sketchup::ComponentInstance)
+    cabinet_instances = instances.reject { |inst| scale_figure_entity?(inst) }
+
+    # Prefer the largest non-figure component in the SKP
+    if cabinet_instances.any?
+      best = cabinet_instances.max_by { |inst| bounds_volume(inst.bounds) }
+      return best.definition if best && best.definition
+    end
+
+    # No component instances — clone root and strip scale figures
+    temp = model.active_entities.add_instance(root_definition, IDENTITY)
+    temp.make_unique
+    clean = temp.definition
+    temp.erase!
+    clean.entities.to_a.each do |entity|
+      entity.erase! if scale_figure_entity?(entity)
+    end
+    clean
+  end
+
   # Make the component origin = bottom-front-left of the geometry so the
-  # place-component cursor sits on the cabinet (Prolance SKPs often have
-  # world-offset axes).
+  # place-component cursor sits on the cabinet.
   def self.prepare_definition_for_placement!(definition, data)
     ents = definition.entities
     return if ents.empty?
+
+    # Remove any nested scale figures that survived extraction
+    ents.to_a.each do |entity|
+      next unless scale_figure_entity?(entity)
+
+      entity.erase! if entity.respond_to?(:erase!)
+    end
 
     bounds = definition.bounds
     return unless bounds && bounds.valid?
@@ -131,6 +180,12 @@ module HomeMerryShop
     bounds = definition.bounds
     return unless bounds && bounds.valid?
 
+    # Guard against absurd leftover bounds (empty scene leftovers)
+    max_dim_m = [bounds.width, bounds.depth, bounds.height].map { |d| d.to_f * 0.0254 }.max
+    if max_dim_m && max_dim_m > 5.0
+      Sketchup.set_status_text('Home & Merry: cleaned oversized SKP bounds')
+    end
+
     tw = data[:width_mm].to_f
     td = data[:depth_mm].to_f
     th = data[:height_mm].to_f
@@ -141,6 +196,9 @@ module HomeMerryShop
     ch = bounds.height.to_f
     return if cw < 0.001 || cd < 0.001 || ch < 0.001
 
+    # Don't scale if source bounds are absurdly large (bad extract)
+    return if [cw, cd, ch].max * 25.4 > 5000.0
+
     sx = (tw / 25.4) / cw
     sy = (td / 25.4) / cd
     sz = (th / 25.4) / ch
@@ -150,9 +208,11 @@ module HomeMerryShop
   end
 
   def self.placement_definition(model, source_definition, data)
+    cabinet_source = extract_cabinet_definition(model, source_definition)
+
     # Clone into a unique definition so we can safely move origin / scale
     # without mutating a cached library component.
-    temp = model.active_entities.add_instance(source_definition, IDENTITY)
+    temp = model.active_entities.add_instance(cabinet_source, IDENTITY)
     temp.make_unique
     definition = temp.definition
     temp.erase!
