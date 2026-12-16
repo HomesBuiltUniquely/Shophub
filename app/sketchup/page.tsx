@@ -1,13 +1,13 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
 
 type CatalogItem = {
   id: string;
   sku: string;
   name: string;
   category: string;
+  path?: string;
   price: number;
   image: string;
   width_mm: number;
@@ -29,23 +29,63 @@ declare global {
   }
 }
 
+const ROOM_ORDER = [
+  'KITCHEN',
+  'GOLA KITCHEN',
+  'CIVIL KITCHEN',
+  'BASE UNIT TPE 2',
+  'BEDROOM',
+  'LIVING',
+];
+
 function isSketchUp() {
   if (typeof window === 'undefined') return false;
   return Boolean(window.sketchup?.place_cabinet) || Boolean(window.__HM_SKETCHUP__);
 }
 
-function dimsLabel(item: CatalogItem) {
-  return `${item.width_mm} × ${item.depth_mm} × ${item.height_mm} mm`;
+function titleCase(value: string) {
+  return value
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function roomLabel(name: string) {
+  const map: Record<string, string> = {
+    KITCHEN: 'Kitchen',
+    'GOLA KITCHEN': 'Gola Kitchen',
+    'CIVIL KITCHEN': 'Civil Kitchen',
+    'BASE UNIT TPE 2': 'Base Units (Type 2)',
+    BEDROOM: 'Bedroom',
+    LIVING: 'Living',
+  };
+  return map[name] || titleCase(name);
+}
+
+function unitTypeOf(item: CatalogItem) {
+  const parts = String(item.path || '')
+    .split('/')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length >= 2 && parts[1] && parts[1] !== item.name) return parts[1];
+  return item.cabinet_type === 'wall' ? 'WALL UNITS' : item.cabinet_type === 'tall' ? 'TALL UNITS' : 'BASE UNITS';
 }
 
 export default function SketchUpCatalogPage() {
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [search, setSearch] = useState('');
-  const [authNeeded, setAuthNeeded] = useState(false);
   const [inSketchUp, setInSketchUp] = useState(false);
-  const [placingId, setPlacingId] = useState<string | null>(null);
+  const [roomType, setRoomType] = useState('KITCHEN');
+  const [unitType, setUnitType] = useState('ALL');
+  const [search, setSearch] = useState('');
+  const [selected, setSelected] = useState<CatalogItem | null>(null);
+  const [widthMm, setWidthMm] = useState(600);
+  const [depthMm, setDepthMm] = useState(580);
+  const [heightMm, setHeightMm] = useState(720);
+  const [placing, setPlacing] = useState(false);
   const [status, setStatus] = useState('');
 
   useEffect(() => {
@@ -55,7 +95,7 @@ export default function SketchUpCatalogPage() {
     try {
       window.sketchup?.ready?.();
     } catch {
-      // not in SketchUp
+      // ignore
     }
     const t = window.setInterval(mark, 800);
     return () => {
@@ -64,27 +104,20 @@ export default function SketchUpCatalogPage() {
     };
   }, []);
 
-  const load = useCallback(async (q = '') => {
+  const load = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const params = new URLSearchParams();
-      if (q.trim()) params.set('q', q.trim());
-      const res = await fetch(`/api/sketchup/catalog?${params.toString()}`, {
-        credentials: 'include',
-        cache: 'no-store',
-      });
+      const res = await fetch('/api/sketchup/catalog', { credentials: 'include', cache: 'no-store' });
       const json = await res.json();
-      if (res.status === 401 && (!json.items || json.items.length === 0)) {
-        setAuthNeeded(true);
-        setItems([]);
-        return;
-      }
-      setAuthNeeded(false);
       if (!res.ok && (!json.items || json.items.length === 0)) {
         throw new Error(json?.error || 'Failed to load catalog');
       }
-      setItems(Array.isArray(json.items) ? json.items : []);
+      const list: CatalogItem[] = Array.isArray(json.items) ? json.items : [];
+      setItems(list);
+      const rooms = Array.from(new Set(list.map((i) => i.category)));
+      const preferred = ROOM_ORDER.find((r) => rooms.includes(r)) || rooms[0] || 'KITCHEN';
+      setRoomType(preferred);
     } catch (e: any) {
       setError(e?.message || 'Failed to load catalog');
       setItems([]);
@@ -97,160 +130,275 @@ export default function SketchUpCatalogPage() {
     load();
   }, [load]);
 
+  const rooms = useMemo(() => {
+    const set = new Set(items.map((i) => i.category).filter(Boolean));
+    return ROOM_ORDER.filter((r) => set.has(r)).concat(
+      Array.from(set)
+        .filter((r) => !ROOM_ORDER.includes(r))
+        .sort()
+    );
+  }, [items]);
+
+  const unitTypes = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      if (item.category !== roomType) continue;
+      const ut = unitTypeOf(item);
+      counts.set(ut, (counts.get(ut) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [items, roomType]);
+
+  useEffect(() => {
+    setUnitType('ALL');
+    setSelected(null);
+    setSearch('');
+  }, [roomType]);
+
   const filtered = useMemo(() => {
+    let list = items.filter((i) => i.category === roomType);
+    if (unitType !== 'ALL') list = list.filter((i) => unitTypeOf(i) === unitType);
     const q = search.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter((item) => `${item.name} ${item.sku} ${item.category}`.toLowerCase().includes(q));
-  }, [items, search]);
+    if (q) {
+      list = list.filter((i) => `${i.name} ${i.sku} ${unitTypeOf(i)}`.toLowerCase().includes(q));
+    }
+    return list;
+  }, [items, roomType, unitType, search]);
 
-  const place = (item: CatalogItem) => {
-    const payload = JSON.stringify({
-      id: item.id,
-      sku: item.sku,
-      name: item.name,
-      width_mm: item.width_mm,
-      depth_mm: item.depth_mm,
-      height_mm: item.height_mm,
-      shelves: item.cabinet_type === 'tall' ? 4 : item.cabinet_type === 'wall' ? 1 : 1,
-      cabinet_type: item.cabinet_type,
-      skp_url: item.skp_url || '',
-    });
+  const openItem = (item: CatalogItem) => {
+    setSelected(item);
+    setWidthMm(item.width_mm || 600);
+    setDepthMm(item.depth_mm || 580);
+    setHeightMm(item.height_mm || 720);
+    setStatus('');
+  };
 
+  const place = (mode: 'free' | 'left' | 'right' = 'free') => {
+    if (!selected) return;
     if (!window.sketchup?.place_cabinet) {
       setStatus('Open this page from the Home & Merry SketchUp plugin to place cabinets.');
       return;
     }
-
-    setPlacingId(item.id);
-    setStatus(`Placing ${item.name}… click in the SketchUp model.`);
+    const payload = JSON.stringify({
+      id: selected.id,
+      sku: selected.sku,
+      name: selected.name,
+      width_mm: Number(widthMm) || selected.width_mm,
+      depth_mm: Number(depthMm) || selected.depth_mm,
+      height_mm: Number(heightMm) || selected.height_mm,
+      shelves: selected.cabinet_type === 'tall' ? 4 : 1,
+      cabinet_type: selected.cabinet_type,
+      skp_url: selected.skp_url || '',
+      place_mode: mode,
+    });
+    setPlacing(true);
+    setStatus('Click in the SketchUp model to place the cabinet.');
     try {
       window.sketchup.place_cabinet(payload, {
         onCompleted: () => {
-          setPlacingId(null);
-          setStatus(`${item.name} ready — click in the model to place.`);
+          setPlacing(false);
+          setStatus(`${selected.name} ready — click in the model.`);
         },
       });
     } catch (e: any) {
-      setPlacingId(null);
+      setPlacing(false);
       setStatus(e?.message || 'Place failed');
     }
   };
 
-  const openLogin = () => {
-    if (window.sketchup?.open_external) {
-      window.sketchup.open_external('/login?next=/sketchup');
-      return;
-    }
-    window.location.href = '/login?next=/sketchup';
-  };
+  if (selected) {
+    return (
+      <div className="min-h-screen bg-[#f7f7f8] text-[#1f2937]">
+        <header className="sticky top-0 z-10 border-b border-black/10 bg-white px-4 py-3">
+          <button
+            type="button"
+            onClick={() => setSelected(null)}
+            className="text-sm font-medium text-[#2563eb]"
+          >
+            ← From Library
+          </button>
+          <h1 className="mt-1 text-lg font-semibold tracking-tight">Add component</h1>
+        </header>
+
+        <main className="px-4 py-4 pb-28">
+          <div className="overflow-hidden rounded-xl border border-black/10 bg-white">
+            <div className="flex h-52 items-center justify-center bg-[#eef1f4]">
+              {selected.image ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={selected.image} alt="" className="h-full w-full object-contain" />
+              ) : (
+                <div className="text-sm text-black/40">No preview</div>
+              )}
+            </div>
+            <div className="border-t border-black/10 px-4 py-3">
+              <div className="text-[11px] uppercase tracking-[0.14em] text-black/40">
+                {unitTypeOf(selected)}
+              </div>
+              <div className="mt-1 text-base font-semibold">{selected.name}</div>
+            </div>
+          </div>
+
+          <section className="mt-4 rounded-xl border border-black/10 bg-white p-4">
+            <h2 className="text-sm font-semibold">Choose dimensions</h2>
+            <div className="mt-3 grid grid-cols-1 gap-3">
+              {[
+                ['Width', widthMm, setWidthMm, selected.width_mm],
+                ['Depth', depthMm, setDepthMm, selected.depth_mm],
+                ['Height', heightMm, setHeightMm, selected.height_mm],
+              ].map(([label, value, setter, fallback]) => (
+                <label key={String(label)} className="block text-xs font-medium text-black/55">
+                  {label as string}
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="number"
+                      value={Number(value)}
+                      onChange={(e) => (setter as (n: number) => void)(Number(e.target.value) || Number(fallback))}
+                      className="w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm outline-none focus:border-[#2563eb]"
+                    />
+                    <span className="text-xs text-black/40">mm</span>
+                  </div>
+                </label>
+              ))}
+            </div>
+          </section>
+
+          {status ? (
+            <div className="mt-3 rounded-lg border border-[#2563eb]/25 bg-[#2563eb]/8 px-3 py-2 text-sm text-[#1e3a8a]">
+              {status}
+            </div>
+          ) : null}
+        </main>
+
+        <footer className="fixed bottom-0 left-0 right-0 border-t border-black/10 bg-white px-3 py-3">
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              disabled={placing || !inSketchUp}
+              onClick={() => place('left')}
+              className="rounded-lg border border-black/15 px-2 py-2.5 text-xs font-semibold disabled:opacity-40"
+            >
+              On left
+            </button>
+            <button
+              type="button"
+              disabled={placing || !inSketchUp}
+              onClick={() => place('free')}
+              className="rounded-lg bg-[#2563eb] px-2 py-2.5 text-xs font-semibold text-white disabled:opacity-40"
+            >
+              {placing ? 'Placing…' : 'Place freely'}
+            </button>
+            <button
+              type="button"
+              disabled={placing || !inSketchUp}
+              onClick={() => place('right')}
+              className="rounded-lg border border-black/15 px-2 py-2.5 text-xs font-semibold disabled:opacity-40"
+            >
+              On right
+            </button>
+          </div>
+          {!inSketchUp ? (
+            <p className="mt-2 text-center text-[11px] text-black/45">Open via the SketchUp plugin to place.</p>
+          ) : null}
+        </footer>
+      </div>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-[#1a1f1c] text-[#f4f0e8]">
-      <header className="sticky top-0 z-10 border-b border-white/10 bg-[#1a1f1c]/95 backdrop-blur px-4 py-3">
-        <div className="text-[10px] uppercase tracking-[0.22em] text-[#c4a574]">Home & Merry</div>
-        <h1 className="mt-0.5 text-lg font-semibold tracking-tight">Cabinet library</h1>
-        <p className="mt-1 text-xs text-white/55">
-          {inSketchUp
-            ? 'Pick a product, then click in the model to place it.'
-            : 'Install the plugin and open Extensions → Home & Merry Cabinets.'}
-        </p>
-        <div className="mt-3">
+    <div className="min-h-screen bg-[#f7f7f8] text-[#1f2937]">
+      <header className="sticky top-0 z-10 border-b border-black/10 bg-white px-4 py-3">
+        <div className="text-[10px] uppercase tracking-[0.18em] text-black/40">From Library</div>
+        <h1 className="mt-0.5 text-lg font-semibold tracking-tight">Add component</h1>
+
+        <div className="mt-3 grid grid-cols-1 gap-2">
+          <label className="block text-[11px] font-medium text-black/50">
+            Room Type
+            <select
+              value={roomType}
+              onChange={(e) => setRoomType(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm outline-none focus:border-[#2563eb]"
+            >
+              {rooms.map((room) => (
+                <option key={room} value={room}>
+                  {roomLabel(room)}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block text-[11px] font-medium text-black/50">
+            Functionality
+            <select
+              value={unitType}
+              onChange={(e) => setUnitType(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm outline-none focus:border-[#2563eb]"
+            >
+              <option value="ALL">All unit types</option>
+              {unitTypes.map((ut) => (
+                <option key={ut.name} value={ut.name}>
+                  {titleCase(ut.name)} ({ut.count})
+                </option>
+              ))}
+            </select>
+          </label>
+
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search cabinets…"
-            className="w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white outline-none placeholder:text-white/35 focus:border-[#c4a574]"
+            placeholder="Search"
+            className="w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm outline-none placeholder:text-black/35 focus:border-[#2563eb]"
           />
+        </div>
+
+        <div className="mt-2 text-[11px] text-black/45">
+          Showing {Math.min(filtered.length, 20)}/{filtered.length} results
         </div>
       </header>
 
-      <main className="px-3 py-3 pb-24">
-        {authNeeded && items.length === 0 ? (
-          <div className="rounded-xl border border-white/10 bg-white/5 p-5 text-center">
-            <p className="text-sm text-white/80">Sign in to load your published shop catalog, or wait for the S3 cabinet library.</p>
-            <button
-              type="button"
-              onClick={openLogin}
-              className="mt-4 w-full rounded-lg bg-[#c4a574] px-4 py-2.5 text-sm font-semibold text-[#1a1f1c]"
-            >
-              Sign in
-            </button>
-          </div>
-        ) : null}
-
+      <main className="px-3 py-3 pb-8">
         {error ? (
-          <div className="mb-3 rounded-lg border border-red-400/30 bg-red-500/10 px-3 py-2 text-sm text-red-100">
-            {error}
-          </div>
-        ) : null}
-
-        {status ? (
-          <div className="mb-3 rounded-lg border border-[#c4a574]/35 bg-[#c4a574]/10 px-3 py-2 text-sm text-[#e8d5b5]">
-            {status}
-          </div>
+          <div className="mb-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>
         ) : null}
 
         {loading ? (
-          <div className="py-16 text-center text-sm text-white/50">Loading catalog…</div>
-        ) : filtered.length === 0 && !authNeeded ? (
-          <div className="py-16 text-center text-sm text-white/50">
-            No published products found. Publish offerings in ShopHub first.
-          </div>
+          <div className="py-16 text-center text-sm text-black/45">Loading library…</div>
+        ) : filtered.length === 0 ? (
+          <div className="py-16 text-center text-sm text-black/45">No cabinets in this room type.</div>
         ) : (
-          <ul className="space-y-2.5">
-            {filtered.map((item) => (
-              <li
-                key={item.id}
-                className="overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]"
-              >
-                <div className="flex gap-3 p-2.5">
-                  <div className="h-20 w-20 shrink-0 overflow-hidden rounded-lg bg-[#2a322c]">
+          <ul className="space-y-2">
+            {filtered.slice(0, 80).map((item) => (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  onClick={() => openItem(item)}
+                  className="flex w-full items-center gap-3 rounded-xl border border-black/10 bg-white p-2.5 text-left hover:border-[#2563eb]/40"
+                >
+                  <div className="h-[72px] w-[72px] shrink-0 overflow-hidden rounded-lg bg-[#eef1f4]">
                     {item.image ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img src={item.image} alt="" className="h-full w-full object-cover" />
                     ) : (
-                      <div className="flex h-full w-full items-center justify-center text-xs font-bold text-white/30">
+                      <div className="flex h-full w-full items-center justify-center text-xs font-bold text-black/30">
                         {(item.name || 'HM').slice(0, 2).toUpperCase()}
                       </div>
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="text-[10px] uppercase tracking-[0.14em] text-white/40">
-                      {item.category}
-                      {item.skp_url ? ' · SKP' : ' · Parametric'}
+                    <div className="truncate text-sm font-semibold text-[#111827]">
+                      {titleCase(unitTypeOf(item))} / {item.name}
                     </div>
-                    <div className="truncate text-sm font-semibold text-white">{item.name}</div>
-                    <div className="mt-0.5 text-[11px] text-white/45">{dimsLabel(item)}</div>
-                    {item.price > 0 ? (
-                      <div className="mt-1 text-sm font-semibold text-[#e8d5b5]">
-                        ₹{item.price.toLocaleString('en-IN')}
-                      </div>
-                    ) : null}
+                    <div className="mt-1 text-[11px] text-black/45">
+                      {item.width_mm} × {item.depth_mm} × {item.height_mm} mm
+                    </div>
                   </div>
-                </div>
-                <div className="border-t border-white/10 px-2.5 py-2">
-                  <button
-                    type="button"
-                    disabled={!inSketchUp || placingId === item.id}
-                    onClick={() => place(item)}
-                    className="w-full rounded-lg bg-[#c4a574] px-3 py-2 text-sm font-semibold text-[#1a1f1c] disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    {placingId === item.id ? 'Placing…' : inSketchUp ? 'Place in SketchUp' : 'Open via plugin'}
-                  </button>
-                </div>
+                </button>
               </li>
             ))}
           </ul>
         )}
       </main>
-
-      <footer className="fixed bottom-0 left-0 right-0 border-t border-white/10 bg-[#141916]/95 px-4 py-2 text-center text-[11px] text-white/40">
-        <Link href="/" className="hover:text-white/70">
-          Full shop
-        </Link>
-        <span className="mx-2">·</span>
-        Parametric carcase when no .skp is attached
-      </footer>
     </div>
   );
 }

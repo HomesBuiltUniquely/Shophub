@@ -11,6 +11,7 @@ type CatalogItem = {
   sku: string;
   name: string;
   category: string;
+  path: string;
   price: number;
   image: string;
   width_mm: number;
@@ -48,6 +49,7 @@ function mapRow(row: any): CatalogItem {
     sku,
     name,
     category: String(row.category || row.room_type || row.room || 'Cabinetry').trim() || 'Cabinetry',
+    path: String(row.path || '').trim(),
     price: Number(row.unit_price ?? row.price ?? 0) || 0,
     image: String(row.primary_image || row.image_url || '').trim(),
     width_mm: widthMm,
@@ -85,6 +87,7 @@ async function loadS3Cabinets(): Promise<CatalogItem[]> {
         sku: String(row.sku || '').trim(),
         name: String(row.name || 'Cabinet').trim(),
         category: String(row.category || 'Cabinetry').trim() || 'Cabinetry',
+        path: String(row.path || '').trim(),
         price: Number(row.price ?? 0) || 0,
         image: String(row.image || '').trim(),
         width_mm: Number(row.width_mm ?? 600) || 600,

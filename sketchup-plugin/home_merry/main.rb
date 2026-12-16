@@ -42,14 +42,14 @@ module HomeMerryShop
     end
 
     @dialog = UI::HtmlDialog.new(
-      dialog_title: 'Home & Merry — Cabinets',
+      dialog_title: 'Home & Merry — Add component',
       preferences_key: 'com.homesbuiltuniquely.homemerry.shop',
       scrollable: true,
       resizable: true,
-      width: 480,
-      height: 780,
-      min_width: 360,
-      min_height: 480,
+      width: 520,
+      height: 820,
+      min_width: 420,
+      min_height: 560,
       style: UI::HtmlDialog::STYLE_DIALOG
     )
 
