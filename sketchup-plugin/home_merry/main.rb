@@ -113,17 +113,43 @@ module HomeMerryShop
   end
 
   SCALE_FIGURE_RE = /susan|sang|foxtrot|stormtrooper|scale\s*figure|2d\s*person|\bteddy\b|\bhuman\b|\bwoman\b|\bman\b|\bperson\b/i
+  # Prolance helper layers/parts inflate the place bounds (door swing arcs, etc.)
+  HELPER_RE = /swing|guide|helper|symbol|ruler|dimension|laying|dash|2d_|ghost|preview_path|open\s*path/i
 
   def self.scale_figure_entity?(entity)
-    name = ''
+    name = entity.respond_to?(:name) ? entity.name.to_s : ''
     def_name = ''
-    if entity.respond_to?(:name)
-      name = entity.name.to_s
-    end
     if entity.is_a?(Sketchup::ComponentInstance) && entity.definition
       def_name = entity.definition.name.to_s
     end
     !!(name =~ SCALE_FIGURE_RE || def_name =~ SCALE_FIGURE_RE)
+  end
+
+  def self.helper_entity?(entity)
+    return true if scale_figure_entity?(entity)
+    return true unless entity.valid?
+
+    name = entity.respond_to?(:name) ? entity.name.to_s : ''
+    return true if name =~ HELPER_RE
+
+    if entity.respond_to?(:layer) && entity.layer
+      return true if entity.layer.name.to_s =~ HELPER_RE || entity.layer.name.to_s =~ /shutter_swing/i
+    end
+
+    if entity.is_a?(Sketchup::ComponentInstance) && entity.definition
+      dname = entity.definition.name.to_s
+      return true if dname =~ HELPER_RE || dname =~ SCALE_FIGURE_RE
+    end
+
+    # Construction / annotation entities
+    return true if entity.is_a?(Sketchup::ConstructionLine) ||
+                   entity.is_a?(Sketchup::ConstructionPoint) ||
+                   entity.is_a?(Sketchup::SectionPlane) ||
+                   entity.is_a?(Sketchup::Text) ||
+                   entity.is_a?(Sketchup::DimensionLinear) ||
+                   entity.is_a?(Sketchup::DimensionRadial)
+
+    false
   end
 
   def self.bounds_volume(bounds)
@@ -132,41 +158,79 @@ module HomeMerryShop
     bounds.width.to_f * bounds.depth.to_f * bounds.height.to_f
   end
 
+  def self.purge_helpers!(entities, depth = 0)
+    return if entities.nil? || depth > 8
+
+    entities.to_a.each do |entity|
+      next unless entity.valid?
+
+      if helper_entity?(entity)
+        entity.erase! if entity.respond_to?(:erase!)
+        next
+      end
+
+      if entity.is_a?(Sketchup::ComponentInstance)
+        entity.make_unique
+        purge_helpers!(entity.definition.entities, depth + 1) if entity.valid? && entity.definition
+      elsif entity.is_a?(Sketchup::Group)
+        purge_helpers!(entity.entities, depth + 1) if entity.valid?
+      end
+    end
+  end
+
+  # Explode nested components/groups so bounds match visible solid geometry.
+  def self.flatten_definition!(definition)
+    return unless definition && definition.entities
+
+    12.times do
+      nested = definition.entities.grep(Sketchup::ComponentInstance) +
+               definition.entities.grep(Sketchup::Group)
+      break if nested.empty?
+
+      nested.each do |entity|
+        next unless entity.valid?
+
+        entity.explode
+      rescue StandardError
+        # ignore explode failures on locked/invalid entities
+      end
+    end
+
+    # Remove leftover helpers after explode
+    purge_helpers!(definition.entities)
+  end
+
   # Prolance .skp files are full models (cabinet + SketchUp scale figure).
   # Return a definition that contains only cabinet geometry.
   def self.extract_cabinet_definition(model, root_definition)
     instances = root_definition.entities.grep(Sketchup::ComponentInstance)
-    cabinet_instances = instances.reject { |inst| scale_figure_entity?(inst) }
+    cabinet_instances = instances.reject { |inst| helper_entity?(inst) }
 
-    # Prefer the largest non-figure component in the SKP
+    # Prefer the largest non-helper component in the SKP
     if cabinet_instances.any?
       best = cabinet_instances.max_by { |inst| bounds_volume(inst.bounds) }
       return best.definition if best && best.definition
     end
 
-    # No component instances — clone root and strip scale figures
+    # No component instances — clone root and strip helpers
     temp = model.active_entities.add_instance(root_definition, IDENTITY)
     temp.make_unique
     clean = temp.definition
     temp.erase!
-    clean.entities.to_a.each do |entity|
-      entity.erase! if scale_figure_entity?(entity)
-    end
+    purge_helpers!(clean.entities)
     clean
   end
 
-  # Make the component origin = bottom-front-left of the geometry so the
-  # place-component cursor sits on the cabinet.
+  # Make the component origin = bottom-front-left of the solid cabinet geometry.
   def self.prepare_definition_for_placement!(definition, data)
     ents = definition.entities
     return if ents.nil? || ents.length < 1
 
-    # Remove any nested scale figures that survived extraction
-    ents.to_a.each do |entity|
-      next unless scale_figure_entity?(entity)
+    purge_helpers!(ents)
+    flatten_definition!(definition)
 
-      entity.erase! if entity.respond_to?(:erase!)
-    end
+    ents = definition.entities
+    return if ents.nil? || ents.length < 1
 
     bounds = definition.bounds
     return unless bounds && bounds.valid?
@@ -180,12 +244,6 @@ module HomeMerryShop
     bounds = definition.bounds
     return unless bounds && bounds.valid?
 
-    # Guard against absurd leftover bounds (empty scene leftovers)
-    max_dim_m = [bounds.width, bounds.depth, bounds.height].map { |d| d.to_f * 0.0254 }.max
-    if max_dim_m && max_dim_m > 5.0
-      Sketchup.set_status_text('Home & Merry: cleaned oversized SKP bounds')
-    end
-
     tw = data[:width_mm].to_f
     td = data[:depth_mm].to_f
     th = data[:height_mm].to_f
@@ -196,7 +254,7 @@ module HomeMerryShop
     ch = bounds.height.to_f
     return if cw < 0.001 || cd < 0.001 || ch < 0.001
 
-    # Don't scale if source bounds are absurdly large (bad extract)
+    # Don't scale if source bounds are still absurdly large
     return if [cw, cd, ch].max * 25.4 > 5000.0
 
     sx = (tw / 25.4) / cw
