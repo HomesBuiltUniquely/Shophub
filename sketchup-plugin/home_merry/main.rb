@@ -490,141 +490,15 @@ module HomeMerryShop
     definition
   end
 
-  # Same feel as SketchUp place_component (follow cursor, click to drop, arrows rotate),
-  # but Space confirms place instead of switching to Select (which cancels native place).
-  class PlaceCabinetTool
-    def initialize(definition)
-      @definition = definition
-      @ip = Sketchup::InputPoint.new
-      @instance = nil
-      @angle = 0.0
-      @origin = ORIGIN.clone
-    end
-
-    def activate
-      @angle = 0.0
-      model = Sketchup.active_model
-      model.start_operation('Place Home & Merry Cabinet', true)
-      @instance = model.active_entities.add_instance(@definition, IDENTITY)
-      Sketchup.set_status_text(
-        'Home & Merry: move to position — click or Space to place — arrows rotate — Esc cancels'
-      )
-    rescue StandardError
-      model.abort_operation if model
-      raise
-    end
-
-    def deactivate(view)
-      view.invalidate if view
-    end
-
-    def resume(view)
-      view.invalidate if view
-    end
-
-    def onCancel(_reason, view)
-      abort_place!
-      view.invalidate if view
-    end
-
-    def getExtents
-      bb = Geom::BoundingBox.new
-      bb.add(@ip.position) if @ip && @ip.valid?
-      bb.add(@instance.bounds) if @instance && @instance.valid?
-      bb
-    end
-
-    def onMouseMove(_flags, x, y, view)
-      @ip.pick(view, x, y)
-      if @ip.valid?
-        @origin = @ip.position
-        apply_transform!
-      end
-      view.tooltip = @ip.tooltip if @ip
-      view.invalidate
-    end
-
-    def onLButtonDown(_flags, x, y, view)
-      @ip.pick(view, x, y)
-      return unless @ip.valid?
-
-      @origin = @ip.position
-      commit_place!
-      view.invalidate
-    end
-
-    def onKeyDown(key, _repeat, _flags, view)
-      case key
-      when VK_SPACE, 32
-        # Consume Space so SketchUp does not switch to Select and kill placement
-        if @ip && @ip.valid?
-          @origin = @ip.position
-        end
-        commit_place!
-        view.invalidate
-        return true
-      when VK_LEFT, VK_UP
-        @angle += 90.0.degrees
-        apply_transform!
-        view.invalidate
-        return true
-      when VK_RIGHT, VK_DOWN
-        @angle -= 90.0.degrees
-        apply_transform!
-        view.invalidate
-        return true
-      end
-      false
-    end
-
-    def onKeyUp(key, _repeat, _flags, _view)
-      # Also consume Space on key-up so Select tool never activates
-      key == VK_SPACE || key == 32
-    end
-
-    def draw(view)
-      @ip.draw(view) if @ip && @ip.valid?
-    end
-
-    private
-
-    def apply_transform!
-      return unless @instance && @instance.valid? && @origin
-
-      @instance.transformation =
-        Geom::Transformation.translation(@origin) *
-        Geom::Transformation.rotation(ORIGIN, Z_AXIS, @angle)
-    end
-
-    def commit_place!
-      return unless @instance && @instance.valid?
-
-      apply_transform!
-      Sketchup.active_model.commit_operation
-      @instance = nil
-      Sketchup.set_status_text('')
-      Sketchup.active_model.select_tool(nil)
-    end
-
-    def abort_place!
-      Sketchup.active_model.abort_operation
-    rescue StandardError
-      @instance.erase! if @instance && @instance.valid?
-    ensure
-      @instance = nil
-      Sketchup.set_status_text('')
-      Sketchup.active_model.select_tool(nil)
-    end
-  end
-
   def self.begin_place(model, definition)
     return unless definition
 
-    Sketchup.set_status_text("Click in the model to place: #{definition.name}")
+    Sketchup.set_status_text(
+      "Place #{definition.name}: move to snap — click to drop — arrows rotate (do not press Space)"
+    )
+    # Native SketchUp place tool — inference pointers + arrow-key rotation
     UI.start_timer(0.05, false) do
-      # Click model first so key events (Space / arrows) go to the tool, not the dialog
-      model.active_view.invalidate if model.active_view
-      model.select_tool(PlaceCabinetTool.new(definition))
+      model.place_component(definition, false)
     end
   end
 
