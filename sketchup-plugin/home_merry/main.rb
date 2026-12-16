@@ -241,18 +241,15 @@ module HomeMerryShop
     end
   end
 
-  # Map Prolance tag names → nested groups (all Untagged). Tags are model-global;
-  # nesting lets the user hide Shutters/Internals inside one cabinet only.
-  PART_GROUP_RE = [
-    [/05_su_prolance_shutters|shutters/i, 'Shutters'],
-    [/04_su_prolance_internal|internal/i, 'Internals'],
-    [/01_su_prolance_carcase|base\s*carcase|carcase/i, 'Carcase']
-  ].freeze
-
+  # Shared Prolance tags (05_su_prolance_shutters, etc.) are model-global — hiding
+  # one hides every cabinet. Remap each placed cabinet onto its own tags:
+  #   HM 1 Shutters / HM 1 Internals / HM 1 Carcase
   def self.part_group_name(layer_name)
-    PART_GROUP_RE.each do |re, name|
-      return name if layer_name.to_s =~ re
-    end
+    n = layer_name.to_s
+    return 'Shutters' if n =~ /05_su_prolance_shutters|shutters/i
+    return 'Internals' if n =~ /04_su_prolance_internal|internal/i
+    return 'Carcase' if n =~ /01_su_prolance_carcase|base\s*carcase|carcase/i
+
     'Cabinet'
   end
 
@@ -264,59 +261,63 @@ module HomeMerryShop
     # ignore locked/invalid layer assignment
   end
 
-  def self.untag_entities!(entities, default_layer, depth = 0)
-    return if entities.nil? || default_layer.nil? || depth > 8
-
-    entities.to_a.each do |entity|
-      next unless entity.valid?
-
-      assign_layer!(entity, default_layer)
-
-      if entity.is_a?(Sketchup::ComponentInstance) && entity.definition
-        untag_entities!(entity.definition.entities, default_layer, depth + 1)
-      elsif entity.is_a?(Sketchup::Group)
-        untag_entities!(entity.entities, default_layer, depth + 1)
-      end
+  def self.ensure_tag(model, name)
+    model.layers.each do |layer|
+      return layer if layer.name == name
     end
+    model.layers.add(name)
   end
 
-  # Rebuild Carcase / Shutters / Internals groups from former Prolance tags, then Untag.
-  def self.regroup_parts_and_untag!(definition, default_layer)
-    return unless definition && definition.entities && default_layer
+  def self.next_cabinet_tag_prefix(model)
+    max = 0
+    model.layers.each do |layer|
+      next unless layer.name =~ /^HM\s+(\d+)\b/
 
-    ents = definition.entities
-    buckets = Hash.new { |h, key| h[key] = [] }
+      n = Regexp.last_match(1).to_i
+      max = n if n > max
+    end
+    "HM #{max + 1}"
+  end
 
-    ents.grep(Sketchup::Face).to_a.each do |face|
-      next unless face.valid?
+  def self.unique_tag_for_prolance_layer(model, prefix, old_name)
+    name = old_name.to_s
+    return nil if name.empty? || name =~ /^(Layer0|Untagged)$/i
+    return nil if helper_label?(name)
 
-      lname = face.layer ? face.layer.name.to_s : ''
-      buckets[part_group_name(lname)] << face
+    ensure_tag(model, "#{prefix} #{part_group_name(name)}")
+  end
+
+  # Give this definition its own Shutters/Internals/Carcase tags (per place).
+  def self.remap_to_unique_tags!(definition, model)
+    return unless definition && definition.entities && model
+
+    prefix = next_cabinet_tag_prefix(model)
+    cache = {}
+
+    walk = lambda do |entities, depth|
+      return if entities.nil? || depth > 8
+
+      entities.to_a.each do |entity|
+        next unless entity.valid?
+
+        if entity.respond_to?(:layer) && entity.layer
+          old = entity.layer.name.to_s
+          unless cache.key?(old)
+            cache[old] = unique_tag_for_prolance_layer(model, prefix, old)
+          end
+          assign_layer!(entity, cache[old]) if cache[old]
+        end
+
+        if entity.is_a?(Sketchup::ComponentInstance) && entity.definition
+          walk.call(entity.definition.entities, depth + 1)
+        elsif entity.is_a?(Sketchup::Group)
+          walk.call(entity.entities, depth + 1)
+        end
+      end
     end
 
-    buckets.each do |group_name, faces|
-      next if faces.empty?
-
-      edges = []
-      faces.each do |face|
-        next unless face.valid?
-
-        face.edges.each { |edge| edges << edge if edge.valid? }
-      end
-      edges.uniq!
-
-      begin
-        group = ents.add_group(faces + edges)
-        group.name = group_name if group
-        assign_layer!(group, default_layer)
-        untag_entities!(group.entities, default_layer) if group
-      rescue StandardError
-        faces.each { |face| assign_layer!(face, default_layer) }
-        edges.each { |edge| assign_layer!(edge, default_layer) }
-      end
-    end
-
-    untag_entities!(ents, default_layer)
+    walk.call(definition.entities, 0)
+    prefix
   end
 
   # Explode nested components/groups so bounds match visible solid geometry.
@@ -377,7 +378,7 @@ module HomeMerryShop
   end
 
   # Make the component origin = bottom-front-left of the solid cabinet geometry.
-  def self.prepare_definition_for_placement!(definition, data, default_layer = nil)
+  def self.prepare_definition_for_placement!(definition, data, model = nil)
     ents = definition.entities
     return if ents.nil? || ents.length < 1
 
@@ -387,7 +388,6 @@ module HomeMerryShop
     ents = definition.entities
     return if ents.nil? || ents.length < 1
 
-    # Origin + scale while faces are still top-level (before regroup).
     bounds = face_bounds(ents)
     bounds = definition.bounds unless bounds.valid? && bounds.width.to_f > 0
     return unless bounds && bounds.valid?
@@ -419,9 +419,8 @@ module HomeMerryShop
       end
     end
 
-    # Prolance tags are model-global — moving geometry to Untagged nested groups
-    # means hiding Shutters on one cabinet no longer affects every cabinet.
-    regroup_parts_and_untag!(definition, default_layer) if default_layer
+    # Per-cabinet tags so Tags panel hide only affects that unit
+    remap_to_unique_tags!(definition, model) if model
   end
 
   def self.placement_definition(model, source_definition, data)
@@ -434,8 +433,7 @@ module HomeMerryShop
     definition = temp.definition
     temp.erase!
 
-    default_layer = model.layers[0] # Untagged — tags are global across the model
-    prepare_definition_for_placement!(definition, data, default_layer)
+    prepare_definition_for_placement!(definition, data, model)
 
     label = data[:name].to_s.strip
     label = definition.name if label.empty?
