@@ -241,6 +241,84 @@ module HomeMerryShop
     end
   end
 
+  # Map Prolance tag names → nested groups (all Untagged). Tags are model-global;
+  # nesting lets the user hide Shutters/Internals inside one cabinet only.
+  PART_GROUP_RE = [
+    [/05_su_prolance_shutters|shutters/i, 'Shutters'],
+    [/04_su_prolance_internal|internal/i, 'Internals'],
+    [/01_su_prolance_carcase|base\s*carcase|carcase/i, 'Carcase']
+  ].freeze
+
+  def self.part_group_name(layer_name)
+    PART_GROUP_RE.each do |re, name|
+      return name if layer_name.to_s =~ re
+    end
+    'Cabinet'
+  end
+
+  def self.assign_layer!(entity, layer)
+    return unless entity && entity.valid? && entity.respond_to?(:layer=) && layer
+
+    entity.layer = layer
+  rescue StandardError
+    # ignore locked/invalid layer assignment
+  end
+
+  def self.untag_entities!(entities, default_layer, depth = 0)
+    return if entities.nil? || default_layer.nil? || depth > 8
+
+    entities.to_a.each do |entity|
+      next unless entity.valid?
+
+      assign_layer!(entity, default_layer)
+
+      if entity.is_a?(Sketchup::ComponentInstance) && entity.definition
+        untag_entities!(entity.definition.entities, default_layer, depth + 1)
+      elsif entity.is_a?(Sketchup::Group)
+        untag_entities!(entity.entities, default_layer, depth + 1)
+      end
+    end
+  end
+
+  # Rebuild Carcase / Shutters / Internals groups from former Prolance tags, then Untag.
+  def self.regroup_parts_and_untag!(definition, default_layer)
+    return unless definition && definition.entities && default_layer
+
+    ents = definition.entities
+    buckets = Hash.new { |h, key| h[key] = [] }
+
+    ents.grep(Sketchup::Face).to_a.each do |face|
+      next unless face.valid?
+
+      lname = face.layer ? face.layer.name.to_s : ''
+      buckets[part_group_name(lname)] << face
+    end
+
+    buckets.each do |group_name, faces|
+      next if faces.empty?
+
+      edges = []
+      faces.each do |face|
+        next unless face.valid?
+
+        face.edges.each { |edge| edges << edge if edge.valid? }
+      end
+      edges.uniq!
+
+      begin
+        group = ents.add_group(faces + edges)
+        group.name = group_name if group
+        assign_layer!(group, default_layer)
+        untag_entities!(group.entities, default_layer) if group
+      rescue StandardError
+        faces.each { |face| assign_layer!(face, default_layer) }
+        edges.each { |edge| assign_layer!(edge, default_layer) }
+      end
+    end
+
+    untag_entities!(ents, default_layer)
+  end
+
   # Explode nested components/groups so bounds match visible solid geometry.
   def self.flatten_definition!(definition)
     return unless definition && definition.entities
@@ -299,7 +377,7 @@ module HomeMerryShop
   end
 
   # Make the component origin = bottom-front-left of the solid cabinet geometry.
-  def self.prepare_definition_for_placement!(definition, data)
+  def self.prepare_definition_for_placement!(definition, data, default_layer = nil)
     ents = definition.entities
     return if ents.nil? || ents.length < 1
 
@@ -309,6 +387,7 @@ module HomeMerryShop
     ents = definition.entities
     return if ents.nil? || ents.length < 1
 
+    # Origin + scale while faces are still top-level (before regroup).
     bounds = face_bounds(ents)
     bounds = definition.bounds unless bounds.valid? && bounds.width.to_f > 0
     return unless bounds && bounds.valid?
@@ -326,22 +405,23 @@ module HomeMerryShop
     tw = data[:width_mm].to_f
     td = data[:depth_mm].to_f
     th = data[:height_mm].to_f
-    return if tw <= 0 || td <= 0 || th <= 0
+    if tw > 0 && td > 0 && th > 0
+      cw = bounds.width.to_f
+      cd = bounds.depth.to_f
+      ch = bounds.height.to_f
+      if cw >= 0.001 && cd >= 0.001 && ch >= 0.001 && [cw, cd, ch].max * 25.4 <= 5000.0
+        sx = (tw / 25.4) / cw
+        sy = (td / 25.4) / cd
+        sz = (th / 25.4) / ch
+        unless (sx - 1.0).abs < 0.01 && (sy - 1.0).abs < 0.01 && (sz - 1.0).abs < 0.01
+          ents.transform_entities(Geom::Transformation.scaling(ORIGIN, sx, sy, sz), ents.to_a)
+        end
+      end
+    end
 
-    cw = bounds.width.to_f
-    cd = bounds.depth.to_f
-    ch = bounds.height.to_f
-    return if cw < 0.001 || cd < 0.001 || ch < 0.001
-
-    # Don't scale if source bounds are still absurdly large (mm)
-    return if [cw, cd, ch].max * 25.4 > 5000.0
-
-    sx = (tw / 25.4) / cw
-    sy = (td / 25.4) / cd
-    sz = (th / 25.4) / ch
-    return if (sx - 1.0).abs < 0.01 && (sy - 1.0).abs < 0.01 && (sz - 1.0).abs < 0.01
-
-    ents.transform_entities(Geom::Transformation.scaling(ORIGIN, sx, sy, sz), ents.to_a)
+    # Prolance tags are model-global — moving geometry to Untagged nested groups
+    # means hiding Shutters on one cabinet no longer affects every cabinet.
+    regroup_parts_and_untag!(definition, default_layer) if default_layer
   end
 
   def self.placement_definition(model, source_definition, data)
@@ -354,7 +434,8 @@ module HomeMerryShop
     definition = temp.definition
     temp.erase!
 
-    prepare_definition_for_placement!(definition, data)
+    default_layer = model.layers[0] # Untagged — tags are global across the model
+    prepare_definition_for_placement!(definition, data, default_layer)
 
     label = data[:name].to_s.strip
     label = definition.name if label.empty?
