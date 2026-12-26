@@ -37,6 +37,8 @@ module HomeMerryShop
 
   def self.open_shop
     if @dialog && @dialog.visible?
+      attach_selection_observer(Sketchup.active_model)
+      notify_selection(Sketchup.active_model&.selection)
       @dialog.bring_to_front
       return
     end
@@ -55,13 +57,20 @@ module HomeMerryShop
 
     bind_callbacks(@dialog)
     @dialog.set_url(catalog_url)
-    @dialog.set_on_closed { @dialog = nil }
+    attach_selection_observer(Sketchup.active_model)
+    @dialog.set_on_closed do
+      model = Sketchup.active_model
+      model.selection.remove_observer(@selection_observer) if model && @selection_observer
+      @dialog = nil
+      @editing_instance = nil
+    end
     @dialog.show
   end
 
   def self.bind_callbacks(dialog)
     dialog.add_action_callback('ready') do |_ctx|
       dialog.execute_script("window.__HM_SKETCHUP__ = true; window.dispatchEvent(new Event('hm-sketchup-ready'));")
+      UI.start_timer(0.1, false) { notify_selection(Sketchup.active_model&.selection) }
     end
 
     dialog.add_action_callback('open_external') do |_ctx, path|
@@ -71,6 +80,14 @@ module HomeMerryShop
     dialog.add_action_callback('place_cabinet') do |_ctx, payload|
       # Defer out of HtmlDialog callback (macOS deadlock with load_from_url / place_component)
       UI.start_timer(0.05, false) { place_cabinet(payload) }
+    end
+
+    dialog.add_action_callback('resize_cabinet') do |_ctx, payload|
+      UI.start_timer(0.05, false) { resize_cabinet(payload) }
+    end
+
+    dialog.add_action_callback('get_selection') do |_ctx|
+      notify_selection(Sketchup.active_model&.selection)
     end
 
     dialog.add_action_callback('ping') do |_ctx|
@@ -484,10 +501,241 @@ module HomeMerryShop
     label = data[:name].to_s.strip
     label = definition.name if label.empty?
     definition.name = "HM #{label}"[0, 80]
+    store_cabinet_attributes!(definition, data)
+    definition
+  end
+
+  def self.store_cabinet_attributes!(definition, data)
+    return unless definition
+
+    definition.set_attribute('HomeMerry', 'id', data[:id].to_s)
     definition.set_attribute('HomeMerry', 'sku', data[:sku].to_s)
     definition.set_attribute('HomeMerry', 'name', data[:name].to_s)
+    definition.set_attribute('HomeMerry', 'image', data[:image].to_s)
+    definition.set_attribute('HomeMerry', 'skp_url', data[:skp_url].to_s)
+    definition.set_attribute('HomeMerry', 'cabinet_type', data[:cabinet_type].to_s)
+    definition.set_attribute('HomeMerry', 'width_mm', data[:width_mm].to_f)
+    definition.set_attribute('HomeMerry', 'depth_mm', data[:depth_mm].to_f)
+    definition.set_attribute('HomeMerry', 'height_mm', data[:height_mm].to_f)
     definition.set_attribute('HomeMerry', 'source', data[:skp_url].to_s.empty? ? 'parametric' : 'skp')
-    definition
+  end
+
+  def self.hm_definition?(definition)
+    return false unless definition
+
+    dict = definition.attribute_dictionary('HomeMerry')
+    return true if dict
+    definition.name.to_s.start_with?('HM ')
+  end
+
+  # Already-placed cabinets often keep the original SKP definition name
+  # (no "HM " prefix). Treat any selected component as a cabinet unless it is
+  # a scale figure / helper.
+  def self.cabinet_instance?(instance)
+    return false unless instance.is_a?(Sketchup::ComponentInstance) && instance.valid?
+    return false if helper_entity?(instance) || scale_figure_entity?(instance)
+
+    definition = instance.definition
+    return false unless definition
+    return true if hm_definition?(definition)
+
+    bounds = definition.bounds
+    return false unless bounds && bounds.valid?
+
+    bounds.width.to_f > 1.0 && bounds.depth.to_f > 1.0 && bounds.height.to_f > 1.0
+  end
+
+  def self.enclosing_hm_instance(entity)
+    model = Sketchup.active_model
+    if model && model.active_path
+      model.active_path.reverse_each do |inst|
+        return inst if cabinet_instance?(inst)
+      end
+    end
+
+    return entity if cabinet_instance?(entity)
+
+    nil
+  end
+
+  def self.selected_hm_instance(selection)
+    return nil unless selection
+
+    selection.each do |entity|
+      inst = enclosing_hm_instance(entity)
+      return inst if inst && inst.valid?
+    end
+    nil
+  end
+
+  def self.dimension_mm(definition, key, bounds_inches)
+    stored = definition.get_attribute('HomeMerry', key).to_f
+    return stored.round if stored > 0
+
+    (bounds_inches.to_f * 25.4).round
+  end
+
+  def self.instance_attr(instance, key)
+    return '' unless instance
+
+    value = instance.get_attribute('HomeMerry', key)
+    return value unless value.nil? || value.to_s.strip.empty?
+
+    instance.definition ? instance.definition.get_attribute('HomeMerry', key) : nil
+  end
+
+  def self.instance_size_mm(instance)
+    definition = instance.definition
+    bounds = definition.bounds
+    tr = instance.transformation
+    [
+      (bounds.width.to_f * tr.xscale.to_f * 25.4).round,
+      (bounds.depth.to_f * tr.yscale.to_f * 25.4).round,
+      (bounds.height.to_f * tr.zscale.to_f * 25.4).round
+    ]
+  end
+
+  def self.stamp_instance!(instance)
+    return unless instance && instance.valid? && instance.definition
+
+    definition = instance.definition
+    %w[id sku name image skp_url cabinet_type source].each do |key|
+      next unless instance.get_attribute('HomeMerry', key).to_s.strip.empty?
+
+      value = definition.get_attribute('HomeMerry', key)
+      instance.set_attribute('HomeMerry', key, value) unless value.nil?
+    end
+
+    width_mm, depth_mm, height_mm = instance_size_mm(instance)
+    instance.set_attribute('HomeMerry', 'width_mm', width_mm) if instance.get_attribute('HomeMerry', 'width_mm').to_f <= 0
+    instance.set_attribute('HomeMerry', 'depth_mm', depth_mm) if instance.get_attribute('HomeMerry', 'depth_mm').to_f <= 0
+    instance.set_attribute('HomeMerry', 'height_mm', height_mm) if instance.get_attribute('HomeMerry', 'height_mm').to_f <= 0
+    if instance.get_attribute('HomeMerry', 'name').to_s.strip.empty?
+      instance.set_attribute('HomeMerry', 'name', definition.name.to_s.sub(/\AHM\s+/, '').sub(/#\d+\z/, ''))
+    end
+  end
+
+  def self.cabinet_payload(instance)
+    return nil unless instance && instance.valid? && instance.definition
+
+    stamp_instance!(instance)
+    definition = instance.definition
+    measured_w, measured_d, measured_h = instance_size_mm(instance)
+    stored_w = instance_attr(instance, 'width_mm').to_f
+    stored_d = instance_attr(instance, 'depth_mm').to_f
+    stored_h = instance_attr(instance, 'height_mm').to_f
+    name = instance_attr(instance, 'name').to_s.strip
+    name = definition.name.to_s.sub(/\AHM\s+/, '').sub(/#\d+\z/, '') if name.empty?
+
+    {
+      'pid' => instance.persistent_id,
+      'id' => instance_attr(instance, 'id').to_s,
+      'sku' => instance_attr(instance, 'sku').to_s,
+      'name' => name,
+      'image' => instance_attr(instance, 'image').to_s,
+      'skp_url' => instance_attr(instance, 'skp_url').to_s,
+      'cabinet_type' => instance_attr(instance, 'cabinet_type').to_s,
+      'width_mm' => stored_w > 0 ? stored_w.round : measured_w,
+      'depth_mm' => stored_d > 0 ? stored_d.round : measured_d,
+      'height_mm' => stored_h > 0 ? stored_h.round : measured_h,
+      'placed' => true
+    }
+  end
+
+  def self.notify_selection(selection)
+    return unless @dialog && @dialog.visible?
+
+    instance = selected_hm_instance(selection)
+    @editing_instance = instance
+    payload = instance ? cabinet_payload(instance) : nil
+    json = payload ? payload.to_json : 'null'
+    @dialog.execute_script("window.__hmCabinetSelected && window.__hmCabinetSelected(#{json});")
+  rescue StandardError
+    # Dialog may be closing
+  end
+
+  def self.attach_selection_observer(model)
+    return unless model
+
+    @selection_observer ||= Class.new(Sketchup::SelectionObserver) do
+      def onSelectionBulkChange(selection)
+        HomeMerryShop.notify_selection(selection)
+      end
+
+      def onSelectionCleared(selection)
+        HomeMerryShop.notify_selection(selection)
+      end
+
+      def onSelectionAdded(selection, _entity)
+        HomeMerryShop.notify_selection(selection)
+      end
+
+      def onSelectionRemoved(selection, _entity)
+        HomeMerryShop.notify_selection(selection)
+      end
+    end.new
+
+    model.selection.remove_observer(@selection_observer) rescue nil
+    model.selection.add_observer(@selection_observer)
+  end
+
+  def self.resize_cabinet(raw)
+    data = symbolize_keys(parse_payload(raw))
+    model = Sketchup.active_model
+    return UI.messagebox('No active SketchUp model.') unless model
+
+    instance = @editing_instance
+    instance = selected_hm_instance(model.selection) unless instance && instance.valid?
+    return UI.messagebox('Select a Home & Merry cabinet to change its dimensions.') unless instance && instance.valid?
+
+    tw = data[:width_mm].to_f
+    td = data[:depth_mm].to_f
+    th = data[:height_mm].to_f
+    return UI.messagebox('Enter valid width, depth, and height.') if tw <= 0 || td <= 0 || th <= 0
+
+    model.start_operation('Resize Home & Merry Cabinet', true)
+    begin
+      instance.make_unique
+      definition = instance.definition
+      bounds = definition.bounds
+      cw = dimension_mm(definition, 'width_mm', bounds.width).to_f
+      cd = dimension_mm(definition, 'depth_mm', bounds.depth).to_f
+      ch = dimension_mm(definition, 'height_mm', bounds.height).to_f
+      raise 'Cabinet size is invalid.' if cw <= 0 || cd <= 0 || ch <= 0
+
+      sx = tw / cw
+      sy = td / cd
+      sz = th / ch
+      unless (sx - 1.0).abs < 0.001 && (sy - 1.0).abs < 0.001 && (sz - 1.0).abs < 0.001
+        definition.entities.transform_entities(
+          Geom::Transformation.scaling(ORIGIN, sx, sy, sz),
+          definition.entities.to_a
+        )
+      end
+
+      store_cabinet_attributes!(definition, {
+        id: instance_attr(instance, 'id'),
+        sku: instance_attr(instance, 'sku'),
+        name: instance_attr(instance, 'name'),
+        image: instance_attr(instance, 'image'),
+        skp_url: instance_attr(instance, 'skp_url'),
+        cabinet_type: instance_attr(instance, 'cabinet_type'),
+        width_mm: tw,
+        depth_mm: td,
+        height_mm: th
+      })
+      instance.set_attribute('HomeMerry', 'width_mm', tw)
+      instance.set_attribute('HomeMerry', 'depth_mm', td)
+      instance.set_attribute('HomeMerry', 'height_mm', th)
+      stamp_instance!(instance)
+      @editing_instance = instance
+      model.commit_operation
+      notify_selection(model.selection)
+      Sketchup.set_status_text("Updated #{definition.name} to #{tw.round} × #{td.round} × #{th.round} mm")
+    rescue StandardError => e
+      model.abort_operation
+      UI.messagebox("Could not resize cabinet:\n#{e.message}")
+    end
   end
 
   def self.begin_place(model, definition)

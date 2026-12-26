@@ -21,12 +21,29 @@ declare global {
   interface Window {
     sketchup?: {
       place_cabinet?: (payload: string, opts?: { onCompleted?: () => void }) => void;
+      resize_cabinet?: (payload: string, opts?: { onCompleted?: () => void }) => void;
+      get_selection?: () => void;
       open_external?: (path: string) => void;
       ready?: () => void;
       ping?: () => void;
     };
     __HM_SKETCHUP__?: boolean;
+    __hmCabinetSelected?: (payload: PlacedCabinet | null) => void;
   }
+}
+
+type PlacedCabinet = {
+  pid?: number;
+  id?: string;
+  sku?: string;
+  name?: string;
+  image?: string;
+  skp_url?: string;
+  cabinet_type?: string;
+  width_mm: number;
+  depth_mm: number;
+  height_mm: number;
+  placed?: boolean;
 }
 
 const ROOM_ORDER = [
@@ -73,6 +90,25 @@ function unitTypeOf(item: CatalogItem) {
   return item.cabinet_type === 'wall' ? 'WALL UNITS' : item.cabinet_type === 'tall' ? 'TALL UNITS' : 'BASE UNITS';
 }
 
+function clamp(n: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, n));
+}
+
+function previewScale(current: number, fallback: number) {
+  const base = fallback > 0 ? fallback : 1;
+  const value = current > 0 ? current : base;
+  return value / base;
+}
+
+function parseMm(text: string, fallback: number) {
+  const n = Number(text);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function digitsOnly(value: string) {
+  return value.replace(/[^\d]/g, '').slice(0, 5);
+}
+
 export default function SketchUpCatalogPage() {
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -82,18 +118,27 @@ export default function SketchUpCatalogPage() {
   const [unitType, setUnitType] = useState('ALL');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<CatalogItem | null>(null);
-  const [widthMm, setWidthMm] = useState(600);
-  const [depthMm, setDepthMm] = useState(580);
-  const [heightMm, setHeightMm] = useState(720);
+  const [widthText, setWidthText] = useState('600');
+  const [depthText, setDepthText] = useState('580');
+  const [heightText, setHeightText] = useState('720');
   const [placing, setPlacing] = useState(false);
+  const [editingPlaced, setEditingPlaced] = useState(false);
   const [status, setStatus] = useState('');
 
   useEffect(() => {
-    const mark = () => setInSketchUp(isSketchUp());
+    const mark = () => {
+      setInSketchUp(isSketchUp());
+      try {
+        window.sketchup?.get_selection?.();
+      } catch {
+        // ignore
+      }
+    };
     mark();
     window.addEventListener('hm-sketchup-ready', mark);
     try {
       window.sketchup?.ready?.();
+      window.sketchup?.get_selection?.();
     } catch {
       // ignore
     }
@@ -101,6 +146,45 @@ export default function SketchUpCatalogPage() {
     return () => {
       window.removeEventListener('hm-sketchup-ready', mark);
       window.clearInterval(t);
+    };
+  }, []);
+
+  useEffect(() => {
+    window.__hmCabinetSelected = (payload) => {
+      if (!payload) {
+        setEditingPlaced((wasEditing) => {
+          if (wasEditing) setSelected(null);
+          return false;
+        });
+        return;
+      }
+      const item: CatalogItem = {
+        id: String(payload.pid || payload.id || payload.sku || payload.name || 'placed'),
+        sku: String(payload.sku || ''),
+        name: String(payload.name || 'Cabinet'),
+        category: '',
+        price: 0,
+        image: String(payload.image || ''),
+        width_mm: Number(payload.width_mm) || 600,
+        depth_mm: Number(payload.depth_mm) || 580,
+        height_mm: Number(payload.height_mm) || 720,
+        skp_url: String(payload.skp_url || ''),
+        cabinet_type: String(payload.cabinet_type || 'base'),
+      };
+      setSelected(item);
+      setEditingPlaced(true);
+      setWidthText(String(item.width_mm));
+      setDepthText(String(item.depth_mm));
+      setHeightText(String(item.height_mm));
+      setStatus('');
+    };
+    try {
+      window.sketchup?.get_selection?.();
+    } catch {
+      // ignore
+    }
+    return () => {
+      window.__hmCabinetSelected = undefined;
     };
   }, []);
 
@@ -169,9 +253,10 @@ export default function SketchUpCatalogPage() {
 
   const openItem = (item: CatalogItem) => {
     setSelected(item);
-    setWidthMm(item.width_mm || 600);
-    setDepthMm(item.depth_mm || 580);
-    setHeightMm(item.height_mm || 720);
+    setEditingPlaced(false);
+    setWidthText(String(item.width_mm || 600));
+    setDepthText(String(item.depth_mm || 580));
+    setHeightText(String(item.height_mm || 720));
     setStatus('');
   };
 
@@ -185,12 +270,13 @@ export default function SketchUpCatalogPage() {
       id: selected.id,
       sku: selected.sku,
       name: selected.name,
-      width_mm: Number(widthMm) || selected.width_mm,
-      depth_mm: Number(depthMm) || selected.depth_mm,
-      height_mm: Number(heightMm) || selected.height_mm,
+      width_mm: parseMm(widthText, selected.width_mm),
+      depth_mm: parseMm(depthText, selected.depth_mm),
+      height_mm: parseMm(heightText, selected.height_mm),
       shelves: selected.cabinet_type === 'tall' ? 4 : 1,
       cabinet_type: selected.cabinet_type,
       skp_url: selected.skp_url || '',
+      image: selected.image || '',
       place_mode: mode,
     });
     setPlacing(true);
@@ -208,26 +294,81 @@ export default function SketchUpCatalogPage() {
     }
   };
 
+  const saveChanges = () => {
+    if (!selected) return;
+    if (!window.sketchup?.resize_cabinet) {
+      setStatus('Open this page from the Home & Merry SketchUp plugin to update cabinets.');
+      return;
+    }
+    const payload = JSON.stringify({
+      width_mm: parseMm(widthText, selected.width_mm),
+      depth_mm: parseMm(depthText, selected.depth_mm),
+      height_mm: parseMm(heightText, selected.height_mm),
+    });
+    setPlacing(true);
+    setStatus('Updating cabinet dimensions…');
+    try {
+      window.sketchup.resize_cabinet(payload, {
+        onCompleted: () => {
+          setPlacing(false);
+          setSelected((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  width_mm: parseMm(widthText, prev.width_mm),
+                  depth_mm: parseMm(depthText, prev.depth_mm),
+                  height_mm: parseMm(heightText, prev.height_mm),
+                }
+              : prev
+          );
+          setStatus('Cabinet dimensions updated.');
+        },
+      });
+    } catch (e: any) {
+      setPlacing(false);
+      setStatus(e?.message || 'Update failed');
+    }
+  };
+
   if (selected) {
+    const widthMm = parseMm(widthText, selected.width_mm || 600);
+    const depthMm = parseMm(depthText, selected.depth_mm || 580);
+    const heightMm = parseMm(heightText, selected.height_mm || 720);
+    const widthScale = clamp(previewScale(widthMm, selected.width_mm || 600), 0.45, 1.85);
+    const heightScale = clamp(previewScale(heightMm, selected.height_mm || 720), 0.45, 1.85);
+    const depthScale = clamp(previewScale(depthMm, selected.depth_mm || 580), 0.7, 1.35);
+
     return (
       <div className="min-h-screen bg-[#f7f7f8] text-[#1f2937]">
         <header className="sticky top-0 z-10 border-b border-black/10 bg-white px-4 py-3">
           <button
             type="button"
-            onClick={() => setSelected(null)}
+            onClick={() => {
+              setSelected(null);
+              setEditingPlaced(false);
+            }}
             className="text-sm font-medium text-[#2563eb]"
           >
             ← From Library
           </button>
-          <h1 className="mt-1 text-lg font-semibold tracking-tight">Add component</h1>
+          <h1 className="mt-1 text-lg font-semibold tracking-tight">
+            {editingPlaced ? 'Choose dimensions' : 'Add component'}
+          </h1>
         </header>
 
         <main className="px-4 py-4 pb-28">
           <div className="overflow-hidden rounded-xl border border-black/10 bg-white">
-            <div className="flex h-52 items-center justify-center bg-[#eef1f4]">
+            <div className="relative flex h-64 items-end justify-center overflow-hidden bg-[#eef1f4] px-4 pb-3 pt-3">
               {selected.image ? (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img src={selected.image} alt="" className="h-full w-full object-contain" />
+                <img
+                  src={selected.image}
+                  alt=""
+                  className="max-h-[170px] max-w-[62%] origin-bottom object-contain transition-transform duration-150 ease-out"
+                  style={{
+                    transform: `scale(${widthScale * (0.94 + 0.06 * depthScale)}, ${heightScale})`,
+                  }}
+                />
               ) : (
                 <div className="text-sm text-black/40">No preview</div>
               )}
@@ -237,6 +378,9 @@ export default function SketchUpCatalogPage() {
                 {unitTypeOf(selected)}
               </div>
               <div className="mt-1 text-base font-semibold">{selected.name}</div>
+              <div className="mt-1 text-[11px] text-black/45">
+                {widthMm} × {depthMm} × {heightMm} mm
+              </div>
             </div>
           </div>
 
@@ -244,17 +388,25 @@ export default function SketchUpCatalogPage() {
             <h2 className="text-sm font-semibold">Choose dimensions</h2>
             <div className="mt-3 grid grid-cols-1 gap-3">
               {[
-                ['Width', widthMm, setWidthMm, selected.width_mm],
-                ['Depth', depthMm, setDepthMm, selected.depth_mm],
-                ['Height', heightMm, setHeightMm, selected.height_mm],
+                ['Width', widthText, setWidthText, selected.width_mm],
+                ['Depth', depthText, setDepthText, selected.depth_mm],
+                ['Height', heightText, setHeightText, selected.height_mm],
               ].map(([label, value, setter, fallback]) => (
                 <label key={String(label)} className="block text-xs font-medium text-black/55">
                   {label as string}
                   <div className="mt-1 flex items-center gap-2">
                     <input
-                      type="number"
-                      value={Number(value)}
-                      onChange={(e) => (setter as (n: number) => void)(Number(e.target.value) || Number(fallback))}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={String(value)}
+                      onChange={(e) => (setter as (n: string) => void)(digitsOnly(e.target.value))}
+                      onBlur={() => {
+                        const next = String(value).trim();
+                        if (!next || Number(next) <= 0) {
+                          (setter as (n: string) => void)(String(fallback));
+                        }
+                      }}
                       className="w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm outline-none focus:border-[#2563eb]"
                     />
                     <span className="text-xs text-black/40">mm</span>
@@ -272,32 +424,43 @@ export default function SketchUpCatalogPage() {
         </main>
 
         <footer className="fixed bottom-0 left-0 right-0 border-t border-black/10 bg-white px-3 py-3">
-          <div className="grid grid-cols-3 gap-2">
+          {editingPlaced ? (
             <button
               type="button"
               disabled={placing || !inSketchUp}
-              onClick={() => place('left')}
-              className="rounded-lg border border-black/15 px-2 py-2.5 text-xs font-semibold disabled:opacity-40"
+              onClick={saveChanges}
+              className="w-full rounded-lg bg-[#1f4e79] px-2 py-2.5 text-sm font-semibold text-white disabled:opacity-40"
             >
-              On left
+              {placing ? 'Saving…' : 'Save Changes'}
             </button>
-            <button
-              type="button"
-              disabled={placing || !inSketchUp}
-              onClick={() => place('free')}
-              className="rounded-lg bg-[#2563eb] px-2 py-2.5 text-xs font-semibold text-white disabled:opacity-40"
-            >
-              {placing ? 'Placing…' : 'Place freely'}
-            </button>
-            <button
-              type="button"
-              disabled={placing || !inSketchUp}
-              onClick={() => place('right')}
-              className="rounded-lg border border-black/15 px-2 py-2.5 text-xs font-semibold disabled:opacity-40"
-            >
-              On right
-            </button>
-          </div>
+          ) : (
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                disabled={placing || !inSketchUp}
+                onClick={() => place('left')}
+                className="rounded-lg border border-black/15 px-2 py-2.5 text-xs font-semibold disabled:opacity-40"
+              >
+                On left
+              </button>
+              <button
+                type="button"
+                disabled={placing || !inSketchUp}
+                onClick={() => place('free')}
+                className="rounded-lg bg-[#2563eb] px-2 py-2.5 text-xs font-semibold text-white disabled:opacity-40"
+              >
+                {placing ? 'Placing…' : 'Place freely'}
+              </button>
+              <button
+                type="button"
+                disabled={placing || !inSketchUp}
+                onClick={() => place('right')}
+                className="rounded-lg border border-black/15 px-2 py-2.5 text-xs font-semibold disabled:opacity-40"
+              >
+                On right
+              </button>
+            </div>
+          )}
           {!inSketchUp ? (
             <p className="mt-2 text-center text-[11px] text-black/45">Open via the SketchUp plugin to place.</p>
           ) : null}
@@ -354,6 +517,9 @@ export default function SketchUpCatalogPage() {
 
         <div className="mt-2 text-[11px] text-black/45">
           Showing {Math.min(filtered.length, 20)}/{filtered.length} results
+        </div>
+        <div className="mt-1 text-[11px] text-[#2563eb]">
+          Click a cabinet in the model to view and edit its dimensions.
         </div>
       </header>
 
